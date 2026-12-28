@@ -38,3 +38,10 @@ Ported Hana master functionality through ec205cdd9a9dd3da20b706c0f08b8d93aa451af
 to Minecraft 1.20.1. Adapted the workspace UI, highlight rendering, mining
 protection, construction scanning and placement to Java 17, MaLiLib 0.16.3,
 Litematica 0.15.4 and legacy inventory NBT. Leaf litter has no 1.20.1 block.
+
+2026-12-29 update by OvOSSK
+Upstream snapshot: 585f10ad0055490239be60a2e7375285d4606bcf
+Hana master for Minecraft 1.20.1, Java 17 and MaLiLib 0.16.3. Adapted
+placement, bucket use, break protection, construction scanning, menu sync,
+workbench and overlays to 1.20.1. Uses legacy item NBT and inventory packets.
+Newer blocks and integrations unavailable on this version are excluded.

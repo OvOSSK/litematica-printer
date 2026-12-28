@@ -10,6 +10,14 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 public class ClickAction extends Action {
+    public static ClickAction forBlockTransformation(@Nullable LocalPlayer player) {
+        var action = new ClickAction();
+        if (player != null && player.getOffhandItem().getUseAnimation() == net.minecraft.world.item.UseAnim.BLOCK) {
+            action.setShift();
+        }
+        return action;
+    }
+
     @Override
     public boolean queueAction(
             @NotNull ActionPort actionBroker,
@@ -23,7 +31,7 @@ public class ClickAction extends Action {
                 blockPos,
                 side,
                 getSides().get(side),
-                false,
+                Boolean.TRUE.equals(this.getShift()),
                 this.clickRepeatCount,
                 expectedItems,
                 ActionPort.ActionSource.PRINT

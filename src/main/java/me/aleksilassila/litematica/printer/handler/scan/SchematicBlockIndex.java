@@ -77,15 +77,7 @@ final class SchematicBlockIndex implements SchematicPositionQuery {
         this.encounteredChunks = loadedChunks.encounterOrder();
         this.encounteredAllFilled = loadedChunks.allFilled();
         if (!loadedChunks.allFilled()) {
-            boolean changed = this.indexedSchematic != schematic
-                    || this.state != State.WAITING
-                    || !sameChunkSnapshot(this.indexedChunks, loadedChunks.stamps());
-            this.nonAirPositions.clear();
-            this.sectionSnapshots.clear();
-            this.indexedSchematic = schematic;
-            this.indexedChunks = loadedChunks.stamps();
-            this.state = State.WAITING;
-            return changed;
+            return this.waitForChunks(schematic, loadedChunks);
         }
         if (this.state == State.READY
                 && this.indexedSchematic == schematic
@@ -112,6 +104,10 @@ final class SchematicBlockIndex implements SchematicPositionQuery {
         if (loadedChunks == null) return false;
         this.encounteredChunks = loadedChunks.encounterOrder();
         this.encounteredAllFilled = loadedChunks.allFilled();
+        return this.waitForChunks(schematic, loadedChunks);
+    }
+
+    private boolean waitForChunks(WorldSchematic schematic, LoadedChunks loadedChunks) {
         boolean changed = this.indexedSchematic != schematic || this.state != State.WAITING
                 || !sameChunkSnapshot(this.indexedChunks, loadedChunks.stamps());
         this.nonAirPositions.clear();
@@ -129,11 +125,6 @@ final class SchematicBlockIndex implements SchematicPositionQuery {
     @Override
     public long forEachInRange(List<PrinterBox> boxes, ScanRegion region, LongConsumer consumer) {
         return this.nonAirPositions.forEachInRange(boxes, region, consumer);
-    }
-
-    SchematicPositionQuery unresolvedPrintQuery(SectionSnapshotStore snapshots) {
-        return (boxes, region, consumer) -> this.nonAirPositions.forEachInRange(
-                boxes, region, snapshots::excludedPrintPositions, consumer);
     }
 
     void clear() {

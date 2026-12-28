@@ -22,39 +22,11 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * 把服务端 carpet-Neko-Addition 的虚空仓库接进打印机的补货责任链。
- *
- * <h2>它取代的是什么</h2>
- * <p>原版打印机缺料时会按顺序拜托 Take It Out（世界容器）、QuickShulker（背包潜影盒）、
- * Chest Tracker（记忆里的箱子）去要货。这些来源的共同点是：<b>发的都是玩家自己攒下的物资</b>。
- * 虚空仓库则是服务端的一笔独立库存。把它挂在 Take It Out 之后、快捷潜影盒之前，
- * 语义就是「确实有地方拿就先拿真的，都拿不到才动用仓库」。</p>
- *
- * <h2>一次请求的时间线</h2>
- * <ol>
- *   <li>{@code request}：把候选物品的注册表 id 打包发过去，标记这套 token 在等回执；</li>
- *   <li>{@code status}：每 tick 轮询 —— 背包里真的出现了就算成功，
- *      收到否定回执就立刻判定缺料，不用干等到超时；</li>
- *   <li>真超时由 {@code MaterialRequestCoordinator} 兜底，它会调用 {@code reset}。</li>
- * </ol>
- *
- * <h2>为什么成功与否以「背包里有没有」为准</h2>
- * <p>服务端回 {@code OK} 只说明它发货了，还要经过一次背包同步才会到客户端手上。
- * 以回执为准会出现「判定成功但手上还是空的」，下一步放置必然失败。</p>
- *
- * <p>从发出补货请求到收到背包更新、完成选取期间持有库存租约，
- * 避免与容器搬运或其他补料组件交叉操作。等待别的组件释放租约不消耗响应超时。</p>
+ * 虚空仓库补货。收到成功回执后仍要等背包同步才能交付，期间保持库存租约。
+ * 等待其他组件释放租约的时间不计入响应超时。
  */
 public final class VoidWarehouseRestockAdapter implements InventoryProvider {
-
-    /**
-     * 同一次缺料失败后，隔多久才肯再问一次服务端。
-     *
-     * <p>coordinator 判定缺料后就把 request 清掉了，而打印机每 tick 都会为同一个缺料重发请求。
-     * 没有这个冷却的话，缺一种方块就会每秒二十次地问服务端要同一种东西 ——
-     * 服务端虽然有 50 毫秒限流拦着，但白白的坐标系写盘开销一点也没省下来。
-     * 5 秒足够让「真的去补货」这件事完成。</p>
-     */
+    // 协调器会清除失败请求，短暂记住缺料结果以免每 tick 重发。
     private static final long FAILED_COOLDOWN_TICKS = 100L;
     private static final long INVENTORY_SYNC_GRACE_TICKS = 5L;
     private static final String LEASE_OWNER = "void_warehouse";
@@ -64,29 +36,21 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
     private final VoidWarehouseRestockPort network;
 
     private MaterialRequest activeRequest;
+    private MaterialRequest sentRequirement;
     private int activeNonce;
     private Object requestPlayer;
     private Object requestLevel;
     private Object requestConnection;
     private long firstSuccessfulReceiptTick = Long.MIN_VALUE;
     private boolean inventorySyncRequested;
+    private boolean observingCancelledTake;
+    private int takeSentAtPlayerTick;
 
     private final Map<FailedRequirement, Long> failedAt = new HashMap<>();
 
-    /**
-     * 返还控制器：到货时往它账上记一笔，等背包吃紧或收工时退回去。
-     *
-     * <p>允许为 {@code null}（单测、自检这类没有运行时的场合）：那时补货照旧，
-     * 只是不记返还账。</p>
-     */
     private VoidWarehouseReturnController returnController;
 
-    /**
-     * 发请求那一刻，候选物品在背包里的件数；到货后拿它算「仓库到底给了多少」。
-     *
-     * <p>为什么不记「哪一格」：服务端塞货时会先合并到已有的同类堆、再找空格，
-     * 落在哪一格由它自己决定，客户端事后无从推断；件数是唯一稳定的口径。</p>
-     */
+    // 服务端可能把材料并入不同槽位，按物品总数差额登记实际到货量。
     private final Map<Item, Integer> heldBefore = new HashMap<>();
 
     public VoidWarehouseRestockAdapter(ActionPort actionBroker) {
@@ -121,6 +85,12 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
 
     @Override
     public MaterialReservation request(MaterialRequest request) {
+        return request(request, false);
+    }
+
+    @Override
+    public MaterialReservation request(MaterialRequest request, boolean inventoryChecked) {
+        if (unsettledDelivery() != null) return unavailable(request);
         if (!enabled(request)) {
             finish();
             return unavailable(request);
@@ -129,7 +99,7 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
         if (!acquireResources()) {
             return pending(request);
         }
-        Item availableItem = findAvailableItem(request);
+        Item availableItem = inventoryChecked ? null : request.findAvailableItem(this.client.player);
         if (availableItem != null) {
             selectCompletedPickBlockItem(request, availableItem);
             finish();
@@ -140,8 +110,9 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
             finish();
             return unavailable(request);
         }
+        var sent = restrictToSentItems(request, candidates);
         // 发货前的件数快照：到货后靠它算净增量（服务端塞不下的部分会回滚）
-        rememberHeldBefore(request);
+        rememberHeldBefore(sent);
         this.requestPlayer = this.client.player;
         this.requestLevel = this.client.level;
         this.requestConnection = this.client.getConnection();
@@ -153,17 +124,22 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
             return unavailable(request);
         }
         this.activeRequest = request;
+        this.sentRequirement = sent;
         this.activeNonce = nonce;
+        this.takeSentAtPlayerTick = this.client.player.tickCount;
         return pending(request);
     }
 
     @Override
     public MaterialReservation status(MaterialRequest request) {
-        if (this.activeRequest == null || this.activeRequest.token() != request.token()) {
+        if (this.observingCancelledTake || this.activeRequest == null || this.activeRequest.token() != request.token()) {
             return unavailable(request);
         }
         if (!Configs.Special.VOID_WAREHOUSE_RESTOCK.getBooleanValue()
                 || this.client.player == null || this.client.level == null) {
+            if (observeCancelledTake()) {
+                return new MaterialReservation(request.token(), MaterialReservation.State.CANCELLED);
+            }
             finish();
             return unavailable(request);
         }
@@ -174,16 +150,25 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
             return pending(request);
         }
         int status = this.network.statusOf(this.activeNonce);
-        Item availableItem = findAvailableItem(request);
-        if (availableItem != null) {
-            if (this.returnController != null && status == PrinterTakeResultPayload.NONE) {
-                // Inventory arrival alone cannot identify its source. Keep ownership until
-                // this request is confirmed, including inventory-before-receipt delivery.
-                return pending(request);
-            }
-            if (status == PrinterTakeResultPayload.OK) {
+        if (status == PrinterTakeResultPayload.NONE && this.returnController != null) {
+            // Inventory arrival alone cannot identify its source while the receipt is pending.
+            return pending(request);
+        }
+        var requirement = status == PrinterTakeResultPayload.OK ? this.sentRequirement : request;
+        Item availableItem = requirement.findAvailableItem(this.client.player);
+        if (status == PrinterTakeResultPayload.OK) {
+            if (availableItem != null) {
                 recordDelivery(request, availableItem);
+            } else if (!hasReceivedSentMaterial()) {
+                // Consume and refill can match the last server snapshot and suppress the normal delta.
+                recoverMissingInventory();
+                return pending(request);
+            } else if (requirement != request) {
+                // An unsent alternative can still be available from the player's own inventory.
+                availableItem = request.findAvailableItem(this.client.player);
             }
+        }
+        if (availableItem != null) {
             selectCompletedPickBlockItem(request, availableItem);
             finish();
             return MaterialReservation.available(request, availableItem);
@@ -192,12 +177,8 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
             // 还没等到回执，继续等；真超时由 coordinator 负责
             return pending(request);
         }
-        if (status == PrinterTakeResultPayload.OK) {
-            // Consume + refill of a one-item stack can match the server's old slot snapshot.
-            // If that suppressed its normal delta, recover with one authoritative full snapshot.
-            recoverMissingInventory();
-            return pending(request);
-        }
+        // A confirmed partial delivery is done. The next provider receives the same requirement.
+        // The receipt has no item or amount, so partial delivery does not create return credit.
         rememberFailure(request);
         finish();
         return unavailable(request);
@@ -216,6 +197,37 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
     @Override
     public boolean isWaitingToStart() {
         return this.activeRequest != null && this.activeNonce == 0;
+    }
+
+    @Override
+    public MaterialRequest unsettledDelivery() {
+        if (!this.observingCancelledTake) return null;
+        if (!isCurrentTake() || this.client.player.tickCount - this.takeSentAtPlayerTick > pendingTimeoutTicks()) {
+            finish();
+            return null;
+        }
+        int status = this.network.statusOf(this.activeNonce);
+        if (status == PrinterTakeResultPayload.NONE) return this.sentRequirement;
+        if (status != PrinterTakeResultPayload.OK || this.sentRequirement.findAvailableItem(this.client.player) == null) {
+            if (status == PrinterTakeResultPayload.OK && !hasReceivedSentMaterial()) return this.sentRequirement;
+            rememberFailure(this.activeRequest);
+        }
+        finish();
+        return null;
+    }
+
+    @Override
+    public void cancelWork() {
+        if (!observeCancelledTake()) finish();
+        this.failedAt.clear();
+    }
+
+    private boolean observeCancelledTake() {
+        if (this.activeNonce == 0 || !isCurrentTake()) return false;
+        // Stop producing immediately. The server may still deliver the take already sent.
+        if (!this.observingCancelledTake) this.actionBroker.releaseOwner(LEASE_OWNER);
+        this.observingCancelledTake = true;
+        return true;
     }
 
     @Override
@@ -263,19 +275,25 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
     private void finish() {
         this.actionBroker.releaseOwner(LEASE_OWNER);
         this.activeRequest = null;
+        this.sentRequirement = null;
         this.activeNonce = 0;
         this.requestPlayer = null;
         this.requestLevel = null;
         this.requestConnection = null;
         this.firstSuccessfulReceiptTick = Long.MIN_VALUE;
         this.inventorySyncRequested = false;
+        this.observingCancelledTake = false;
         this.heldBefore.clear();
         this.network.forget();
     }
 
+    private boolean isCurrentTake() {
+        return this.client.player == this.requestPlayer && this.client.level == this.requestLevel
+                && this.client.getConnection() == this.requestConnection;
+    }
+
     private void recoverMissingInventory() {
-        if (this.inventorySyncRequested || this.client.player != this.requestPlayer
-                || this.client.level != this.requestLevel || this.client.getConnection() != this.requestConnection) {
+        if (this.inventorySyncRequested || !isCurrentTake()) {
             return;
         }
         long now = gameTick();
@@ -298,16 +316,6 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
                 && this.client.player.containerMenu == this.client.player.inventoryMenu
                 && this.actionBroker.tryAcquire(LEASE_OWNER,
                         EnumSet.of(ResourceLease.INVENTORY, ResourceLease.CONTAINER, ResourceLease.MAIN_HAND), 0L);
-    }
-
-    private Item findAvailableItem(MaterialRequest request) {
-        for (Item item : request.acceptedItems()) {
-            if (InventoryUtils.playerHasItemInInventory(this.client.player, item,
-                    request::acceptsStack, request.minimumCount())) {
-                return item;
-            }
-        }
-        return null;
     }
 
     private static void selectCompletedPickBlockItem(MaterialRequest request, Item item) {
@@ -335,6 +343,19 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
         return List.copyOf(candidates);
     }
 
+    private static MaterialRequest restrictToSentItems(MaterialRequest request, List<String> candidates) {
+        if (candidates.size() == request.acceptedItems().size()) return request;
+        var sent = request.acceptedItems().stream().filter(item -> {
+            ResourceLocation key = BuiltInRegistries.ITEM.getKey(item);
+            return key != null && candidates.contains(key.toString());
+        }).toList();
+        Item preferred = sent.contains(request.preferredItem()) ? request.preferredItem() : sent.get(0);
+        int minimum = request.isReservedPrint() && preferred != request.preferredItem()
+                ? request.otherReserveMinimums().getOrDefault(preferred, 1) : request.minimumCount();
+        return new MaterialRequest(request.token(), sent, preferred, minimum, request.source(),
+                request.emptyShulkerOnly(), request.requiredComponents(), request.otherReserveMinimums(), request.stackReserve());
+    }
+
     private static void addCandidate(List<String> candidates, Item item) {
         if (item == null || candidates.size() >= PrinterTakePayload.MAX_CANDIDATES) {
             return;
@@ -355,14 +376,20 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
      */
     private void rememberHeldBefore(MaterialRequest request) {
         this.heldBefore.clear();
-        if (this.returnController == null) {
+        if (!request.isReservedPrint() && request.minimumCount() == 1
+                && (this.returnController == null || !booksAsLeftover(request.source()))) {
             return;
         }
         for (Item item : request.acceptedItems()) {
-            if (item != null) {
-                this.heldBefore.put(item, countHeld(item));
-            }
+            this.heldBefore.put(item, countHeld(item));
         }
+    }
+
+    private boolean hasReceivedSentMaterial() {
+        for (var entry : this.heldBefore.entrySet()) {
+            if (countHeld(entry.getKey()) > entry.getValue()) return true;
+        }
+        return false;
     }
 
     /**
@@ -378,17 +405,11 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
      * 于是刚发到手就退回、下一 tick 再要，形成「退 → 要 → 退」的空转。</p>
      */
     private void recordDelivery(MaterialRequest request, Item item) {
-        if (this.returnController == null) {
+        if (this.returnController == null || !booksAsLeftover(request.source())) {
             return;
         }
         int before = this.heldBefore.getOrDefault(item, 0);
         int now = countHeld(item);
-        // 基线无论如何都要推进：它是「这一批到货了多少」的参照，与记不记账无关。
-        // 不推进的话，下一批真打印会把这一批 pick block 的增量一起算成自己的到货量。
-        this.heldBefore.put(item, now);
-        if (!booksAsLeftover(request.source())) {
-            return;
-        }
         int delivered = now - before;
         if (delivered > 0) {
             this.returnController.recordTaken(item, delivered);
@@ -405,15 +426,11 @@ public final class VoidWarehouseRestockAdapter implements InventoryProvider {
      * （有界面开着）时直接 {@code return} 不发货，所以界面一开就不退、一关就退，
      * 看起来像「东西凭空没了」。</p>
      *
-     * <p>另外两个补货适配器（{@code TakeItOutAdapter} / {@code ChestTrackerAdapter}）
-     * 都按 {@code source} 分流，这里必须一致，否则同一个中键在三条补货路线上有三种语义。</p>
-     *
      * <p>抽成静态方法是为了让这条边界在单测里咬死（{@code VoidWarehouseReturnLedgerTest}）——
-     * 玩家取物来源不属于打印耗材，包括受限的 TIO 自动取物。</p>
+     * 玩家取物来源不属于打印耗材。</p>
      */
     static boolean booksAsLeftover(MaterialRequest.Source source) {
-        return source != MaterialRequest.Source.PICK_BLOCK
-                && source != MaterialRequest.Source.TAKE_IT_OUT_PICK;
+        return source != MaterialRequest.Source.PICK_BLOCK;
     }
 
     /** 主背包 + 快捷栏里某种物品的件数（与服务端的 36 格口径一致）。 */

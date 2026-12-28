@@ -8,6 +8,8 @@ import net.minecraft.world.phys.BlockHitResult;
 
 @SuppressWarnings("UnusedReturnValue")
 public interface MultiPlayerGameModeExtension {
+    void litematica_printer$recordSentHotbarSlot(int slot);
+
     InteractionResult litematica_printer$useItemOn(boolean localPrediction, InteractionHand hand, BlockHitResult blockHit);
 
     default InteractionResult litematica_printer$useItem(InteractionHand hand,
@@ -36,6 +38,10 @@ public interface MultiPlayerGameModeExtension {
     }
 
     default void litematica_printer$confirmServerBlockUpdate(BlockPos blockPos) {
+    }
+
+    default void litematica_printer$confirmServerBlockUpdate(BlockPos blockPos, boolean confirmedAir) {
+        litematica_printer$confirmServerBlockUpdate(blockPos);
     }
 
     default void litematica_printer$resetRuntime() {

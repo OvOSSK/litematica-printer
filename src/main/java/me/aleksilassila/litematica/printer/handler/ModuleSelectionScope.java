@@ -18,6 +18,8 @@ final class ModuleSelectionScope {
     private final FeatureModuleBase owner;
     @Nullable private final ConfigOptionList selectionConfig;
     @Nullable private ScopeCacheKey cachedKey;
+    private boolean scanning;
+    @Nullable private List<PrinterBox> scanPlacements;
     private List<PrinterBox> cachedBoxes = List.of();
 
     ModuleSelectionScope(FeatureModuleBase owner, @Nullable ConfigOptionList selectionConfig) {
@@ -26,40 +28,51 @@ final class ModuleSelectionScope {
     }
 
     void clearCache() {
+        this.scanPlacements = null;
         this.cachedKey = null;
         this.cachedBoxes = List.of();
     }
 
+    void beginScan() {
+        this.scanning = true;
+    }
+
+    void endScan() {
+        this.scanning = false;
+        this.scanPlacements = null;
+    }
+
     @Nullable PrinterBox enclosingBox(PrinterBox interactionBox) {
-        PrinterBox result = null;
-        for (PrinterBox box : this.boxes(interactionBox)) {
-            result = result == null ? box : new PrinterBox(
-                    Math.min(result.minX, box.minX), Math.min(result.minY, box.minY),
-                    Math.min(result.minZ, box.minZ), Math.max(result.maxX, box.maxX),
-                    Math.max(result.maxY, box.maxY), Math.max(result.maxZ, box.maxZ));
-        }
-        return result;
+        return PrinterBox.enclosing(this.boxes(interactionBox));
     }
 
     List<PrinterBox> boxes(PrinterBox interactionBox) {
         if (interactionBox == null) return List.of();
         SelectionType selectionType = this.currentSelectionType();
+        PrinterBox selectionBounds = this.clampToConfiguredSelection(interactionBox, selectionType);
+        if (selectionBounds == null) return List.of();
         List<PrinterBox> baseBoxes;
         if (this.owner.isSchematicBlockHandler()) {
-            baseBoxes = this.owner.litematica.createSchematicPlacementBoxes();
+            // Only share the placement enumeration during one synchronous pass. Layer and player bounds stay live.
+            baseBoxes = this.scanPlacements;
+            if (baseBoxes == null) {
+                baseBoxes = this.owner.litematica.createSchematicPlacementBoxes();
+                if (this.scanning) {
+                    baseBoxes = List.copyOf(baseBoxes);
+                    this.scanPlacements = baseBoxes;
+                }
+            }
         } else if (this.owner.requiresSelection1ModeRangeCheck()) {
             baseBoxes = this.owner.litematica.createSelectionBoxes();
         } else {
             baseBoxes = List.of(interactionBox);
         }
         // Selection corners and enabled placements can change while the player stays still.
-        ScopeCacheKey cacheKey = cacheKey(interactionBox, selectionType,
-                this.clampToConfiguredSelection(interactionBox), baseBoxes);
+        ScopeCacheKey cacheKey = cacheKey(interactionBox, selectionType, selectionBounds, baseBoxes);
         if (cacheKey.equals(this.cachedKey)) return this.cachedBoxes;
         List<PrinterBox> result = new ArrayList<>(baseBoxes.size());
         for (PrinterBox baseBox : baseBoxes) {
-            PrinterBox bounded = intersect(interactionBox, baseBox);
-            bounded = this.clampToConfiguredSelection(bounded);
+            PrinterBox bounded = intersect(selectionBounds, baseBox);
             if (bounded != null) result.add(bounded);
         }
         this.cachedKey = cacheKey;
@@ -110,9 +123,9 @@ final class ModuleSelectionScope {
         };
     }
 
-    private @Nullable PrinterBox clampToConfiguredSelection(@Nullable PrinterBox box) {
-        if (box == null || this.selectionConfig == null) return box;
-        if (!(this.selectionConfig.getOptionListValue() instanceof SelectionType selectionType)) return null;
+    private @Nullable PrinterBox clampToConfiguredSelection(PrinterBox box, @Nullable SelectionType selectionType) {
+        if (this.selectionConfig == null) return box;
+        if (selectionType == null) return null;
         LocalPlayer player = this.owner.player;
         return switch (selectionType) {
             case LITEMATICA_SELECTION -> box;

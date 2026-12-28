@@ -7,6 +7,7 @@ import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.core.action.ResourceLease;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent;
 import me.aleksilassila.litematica.printer.enums.FillBlockModeType;
+import me.aleksilassila.litematica.printer.enums.CoverMobType;
 import me.aleksilassila.litematica.printer.enums.PrintModeType;
 import me.aleksilassila.litematica.printer.handler.FeatureModuleBase;
 import me.aleksilassila.litematica.printer.handler.HudStatsManager;
@@ -35,7 +36,6 @@ import net.minecraft.world.level.block.FallingBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.Vec3;
 
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -44,7 +44,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Predicate;
 
-/** Places a configured block in the two-block spaces where Wither Skeletons can spawn. */
+/** Places a configured block in geometric spawn spaces for the selected mob profile. */
 public final class CoverHandler extends FeatureModuleBase {
     public static final String NAME = "cover";
 
@@ -61,12 +61,15 @@ public final class CoverHandler extends FeatureModuleBase {
         runtime.events().subscribe(event -> {
             if (event instanceof RuntimeEvent.BlockUpdated update) {
                 BlockPos pos = new BlockPos(update.x(), update.y(), update.z());
-                if (this.inFlightTargets.remove(pos)) {
-                    this.inFlightSince.remove(pos);
-                    if (this.isCoverTarget(pos)) {
-                        this.retryTargets.add(pos);
+                if (ConfigUtils.isEnable() && ConfigUtils.isCoverMode()) {
+                    // Cover candidates depend on their floor and headroom as well as the target cell.
+                    this.scanEngine.reoffer(NAME, pos.above());
+                    for (int offset = 1; offset < coverProfile().clearance(); offset++) {
+                        this.scanEngine.reoffer(NAME, pos.below(offset));
                     }
                 }
+                InFlightTargetSupport.onBlockUpdated(pos, this.inFlightTargets, this.inFlightSince,
+                        this.retryTargets, this::isCoverTarget);
             }
         });
     }
@@ -108,8 +111,6 @@ public final class CoverHandler extends FeatureModuleBase {
             }
             if (configured.isEmpty()) {
                 this.coverItems = new Item[0];
-            }
-            if (configured.isEmpty()) {
                 this.hudStats.recordStatus(HudStatsManager.Mode.COVER, HudStatus.LIST_NO_MATCH);
             } else if (this.coverItems.length == 0) {
                 this.hudStats.recordStatus(HudStatsManager.Mode.COVER, HudStatus.LIST_NO_MATCH);
@@ -164,12 +165,9 @@ public final class CoverHandler extends FeatureModuleBase {
         List<PrinterBox> sourceBoxes = this.getScanSourceBoxes(interactionBox);
         Predicate<BlockPos> selection = this.createSelectionRangePredicate();
         Predicate<BlockPos> reach = this.createScanReachPredicate();
-        List<BlockPos> retained = this.retryTargets.stream()
-                .filter(pos -> !this.inFlightTargets.contains(pos)
-                        && reach.test(pos)
-                        && selection.test(pos)
-                        && this.isCoverTarget(pos))
-                .toList();
+        List<BlockPos> retained = StableCandidateMerge.collectRetries(this.retryTargets,
+                pos -> !this.inFlightTargets.contains(pos) && reach.test(pos) && selection.test(pos),
+                this::isCoverTarget);
         if (sourceBoxes.isEmpty()) {
             return StableCandidateMerge.merge(retained, List.of(), this.scanEngine.targetComparator(NAME));
         }
@@ -182,9 +180,9 @@ public final class CoverHandler extends FeatureModuleBase {
                 this.player,
                 this.getScanGuardLimit(),
                 ScanIntent.CUSTOM,
-                pos -> this.isCoverTarget(pos)
-                        && !this.retryTargets.contains(pos)
-                        && !this.inFlightTargets.contains(pos),
+                pos -> !this.retryTargets.contains(pos)
+                        && !this.inFlightTargets.contains(pos)
+                        && this.isCoverTarget(pos),
                 pos -> reach.test(pos) && selection.test(pos)
         );
         return StableCandidateMerge.merge(retained, source, this.scanEngine.targetComparator(NAME),
@@ -193,6 +191,12 @@ public final class CoverHandler extends FeatureModuleBase {
 
     @Override
     public boolean canIterationBlockPos(BlockPos pos) {
+        if (Configs.Cover.COVER_BLOCK_MODE.getOptionListValue() == FillBlockModeType.HANDHELD) {
+            ItemStack held = this.player == null ? ItemStack.EMPTY : this.player.getMainHandItem();
+            if (held.isEmpty() || held.getCount() <= 0 || !(held.getItem() instanceof BlockItem)) {
+                return false;
+            }
+        }
         return this.coverItems.length > 0 && this.isCoverTarget(pos);
     }
 
@@ -215,14 +219,10 @@ public final class CoverHandler extends FeatureModuleBase {
 
         ItemStack held = this.player.getMainHandItem();
         boolean handheld = Configs.Cover.COVER_BLOCK_MODE.getOptionListValue() == FillBlockModeType.HANDHELD;
-        if (Configs.Placement.FALLING_CHECK.getBooleanValue()
-                && held.getItem() instanceof BlockItem blockItem
-                && blockItem.getBlock() instanceof FallingBlock block
-                && FallingBlock.isFree(this.level.getBlockState(pos.below()))) {
-            this.hudStats.recordDeferred(HudStatsManager.Mode.COVER, HudStatus.FALLING_NO_SUPPORT);
-            MessageUtils.setOverlayMessage(I18n.FALLING_BLOCK_NO_SUPPORT.getName(block.getName().getString()));
-            this.retryTargets.add(pos.immutable());
+        if (handheld && (held.isEmpty() || held.getCount() <= 0 || !(held.getItem() instanceof BlockItem))) {
+            this.hudStats.recordStatus(HudStatsManager.Mode.COVER, HudStatus.MAIN_HAND_NO_BLOCK);
             this.setIterationConsumedEffectiveExecution(false);
+            skipIteration.set(true);
             return;
         }
 
@@ -242,6 +242,19 @@ public final class CoverHandler extends FeatureModuleBase {
         }
         if (!handheld) {
             this.missingMaterials.resolve(this.coverItems, null);
+        }
+
+        // The selected item may differ from the previously held item after auto-selection.
+        held = this.player.getMainHandItem();
+        if (Configs.Placement.FALLING_CHECK.getBooleanValue()
+                && held.getItem() instanceof BlockItem blockItem
+                && blockItem.getBlock() instanceof FallingBlock block
+                && FallingBlock.isFree(this.level.getBlockState(pos.below()))) {
+            this.hudStats.recordDeferred(HudStatsManager.Mode.COVER, HudStatus.FALLING_NO_SUPPORT);
+            MessageUtils.setOverlayMessage(I18n.FALLING_BLOCK_NO_SUPPORT.getName(block.getName().getString()));
+            this.retryTargets.add(pos.immutable());
+            this.setIterationConsumedEffectiveExecution(false);
+            return;
         }
 
         BlockPos support = pos.below();
@@ -275,6 +288,21 @@ public final class CoverHandler extends FeatureModuleBase {
             this.retryTargets.add(pos.immutable());
             this.setIterationConsumedEffectiveExecution(false);
             skipIteration.set(true);
+            return;
+        }
+        var queuedLevel = this.level;
+        var queuedProfile = coverProfile();
+        BlockPos queuedPos = pos.immutable();
+        if (!this.actionBroker.setQueueValidity(() -> this.level == queuedLevel
+                && ConfigUtils.isEnable() && ConfigUtils.isCoverMode()
+                && coverProfile() == queuedProfile
+                && this.isCoverTarget(queuedPos)
+                && this.canReachIterationPosition(queuedPos)
+                && this.player.getEyePosition().distanceToSqr(hitPos) <= interactionRange * interactionRange
+                && this.createSelectionRangePredicate().test(queuedPos))) {
+            this.actionBroker.cancelQueue();
+            this.retryTargets.add(pos.immutable());
+            this.setIterationConsumedEffectiveExecution(false);
             return;
         }
         this.actionBroker.setLook(new PlayerLook(Direction.UP));
@@ -316,34 +344,22 @@ public final class CoverHandler extends FeatureModuleBase {
     }
 
     private void refreshTargetStates() {
-        if (this.level == null) {
-            return;
-        }
-        this.retryTargets.removeIf(pos -> !this.isCoverTarget(pos));
-        long now = this.level.getGameTime();
-        List<BlockPos> stale = new ArrayList<>();
-        for (Map.Entry<BlockPos, Long> entry : this.inFlightSince.entrySet()) {
-            BlockPos pos = entry.getKey();
-            if (!this.inFlightTargets.contains(pos) || !this.isCoverTarget(pos)) {
-                stale.add(pos);
-            } else if (now > entry.getValue()) {
-                this.inFlightTargets.remove(pos);
-                this.retryTargets.add(pos);
-                stale.add(pos);
-            }
-        }
-        for (BlockPos pos : stale) {
-            this.inFlightSince.remove(pos);
-        }
+        InFlightTargetSupport.refresh(this.level, this.inFlightTargets, this.inFlightSince,
+                this.retryTargets, this::isCoverTarget);
     }
 
     private int getScanConfigHash() {
         int result = Configs.Cover.COVER_SELECTION_TYPE.getOptionListValue().hashCode();
         result = 31 * result + Configs.Cover.COVER_BLOCK_MODE.getOptionListValue().hashCode();
+        result = 31 * result + coverProfile().hashCode();
         result = 31 * result + Configs.Cover.COVER_BLOCK_LIST.getStrings().hashCode();
         result = 31 * result + Boolean.hashCode(Configs.Core.CHECK_PLAYER_INTERACTION_RANGE.getBooleanValue());
         result = 31 * result + ConfigUtils.getWorkRange();
         return result;
+    }
+
+    private static CoverMobType coverProfile() {
+        return (CoverMobType) Configs.Cover.COVER_MOB_TYPE.getOptionListValue();
     }
 
     private boolean isCoverTarget(BlockPos pos) {
@@ -353,6 +369,6 @@ public final class CoverHandler extends FeatureModuleBase {
     private boolean isCoverTarget(BlockState state, BlockPos pos) {
         return this.level != null
                 && BlockUtils.isReplaceable(state)
-                && SpawnCheckUtils.canWitherSkeletonSpawn(this.level, pos);
+                && SpawnCheckUtils.hasCoverableSpace(this.level, pos, coverProfile());
     }
 }

@@ -10,6 +10,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 import java.util.function.Predicate;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.state.BlockState;
@@ -18,12 +19,16 @@ final class QueuedClick {
     final BlockPos target;
     final Direction side;
     Vec3 hitModifier;
+    /** World-axis offset from the face center, scaled by 0.5 at dispatch. */
     final Vec3 physicalHitModifier;
     final boolean useShift;
     boolean useProtocol;
     boolean waterSurfacePlacement;
+    @Nullable BlockState bucketGoal;
+    boolean passiveItemAdjustment;
     final int repeatCount;
     final PlacementPolicy policy;
+    final ActionManager.ActionSource source;
     @Nullable
     final Vec3 queuedPlayerPosition;
     final long queuedTick;
@@ -32,10 +37,13 @@ final class QueuedClick {
     @Nullable
     Consumer<ActionManager.SendResult> completionListener;
     @Nullable
+    IntConsumer useItemOnSent;
+    @Nullable
     Predicate<ItemStack> expectedStackPredicate;
     @Nullable
     BlockPos warehouseTarget;
     int warehouseExpectedStateId;
+    int warehouseRejectedIceNonce;
     @Nullable
     BlockState warehouseDesiredState;
 
@@ -45,7 +53,8 @@ final class QueuedClick {
             @NotNull Vec3 hitModifier,
             boolean useShift,
             int repeatCount,
-            @NotNull PlacementPolicy policy
+            @NotNull PlacementPolicy policy,
+            @NotNull ActionManager.ActionSource source
     ) {
         this.target = target;
         this.side = side;
@@ -54,6 +63,7 @@ final class QueuedClick {
         this.useShift = useShift;
         this.repeatCount = Math.max(1, repeatCount);
         this.policy = policy;
+        this.source = source;
         Minecraft client = Minecraft.getInstance();
         this.queuedPlayerPosition = client.player == null ? null : client.player.position();
         this.queuedTick = client.level == null ? Long.MIN_VALUE : client.level.getGameTime();

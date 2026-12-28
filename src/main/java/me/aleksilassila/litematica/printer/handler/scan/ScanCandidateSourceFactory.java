@@ -68,7 +68,7 @@ final class ScanCandidateSourceFactory {
     ) {
         int scanLimit = unbounded ? Integer.MAX_VALUE : this.getScanLimit(scanGuardLimit);
         ScanMetricsAccumulator metrics = this.sessions.metrics(metricsOwnerKey);
-        PrinterBox sourceBounds = enclosingBox(sourceBoxes);
+        PrinterBox sourceBounds = PrinterBox.enclosing(sourceBoxes);
         if (sourceBounds == null) {
             return List.of();
         }
@@ -84,6 +84,7 @@ final class ScanCandidateSourceFactory {
                 this.generationSequence
         );
         long sourceRevision = session.sourceRevision();
+        long chunkRevision = session.chunkRechecks.version();
         return new ScanCandidateIterable() {
             private final ScanAvailability[] state = {session.hasPendingSource(tickTime)
                     ? ScanAvailability.READY : ScanAvailability.COMPLETE};
@@ -94,12 +95,21 @@ final class ScanCandidateSourceFactory {
             }
 
             @Override public boolean isValid() {
+                return this.isScopeCurrent() && session.chunkRechecks.version() == chunkRevision;
+            }
+
+            @Override public boolean isChunkCurrent(BlockPos pos) {
+                return session.chunkRechecks.current(pos, chunkRevision);
+            }
+
+            @Override public boolean isScopeCurrent() {
                 return session.belongsTo(ScanCandidateSourceFactory.this.runtimeEpoch)
                         && session.sourceRevision() == sourceRevision;
             }
 
             @Override
             public Iterator<BlockPos> iterator() {
+                if (!this.isValid()) return java.util.Collections.emptyIterator();
                 return new Iterator<>() {
                     private final long deliveryGeneration = session.beginDeliveryIterator();
                     private final LongSet emitted = new LongOpenHashSet();
@@ -114,9 +124,7 @@ final class ScanCandidateSourceFactory {
                     private int considered;
 
                     private void prepare() {
-                        if (!session.belongsTo(ScanCandidateSourceFactory.this.runtimeEpoch)
-                                || session.sourceRevision() != sourceRevision
-                                || !session.acceptsDeliveryIterator(this.deliveryGeneration)) {
+                        if (!isValid() || !session.acceptsDeliveryIterator(this.deliveryGeneration)) {
                             this.next = null;
                             this.prepared = true;
                             state[0] = ScanAvailability.COMPLETE;
@@ -133,9 +141,7 @@ final class ScanCandidateSourceFactory {
                         boolean budgetHit = false;
                         try {
                             while (this.considered < scanLimit) {
-                                if (!unbounded
-                                        && ScanCandidateSourceFactory.this.budget.isExceeded(
-                                        metricsOwnerKey, budgetStart)) {
+                                if (!unbounded && ScanCandidateSourceFactory.this.budget.isExceeded(budgetStart)) {
                                     budgetHit = true;
                                     break;
                                 }
@@ -150,14 +156,12 @@ final class ScanCandidateSourceFactory {
                                 Candidate candidate = session.next(
                                         this.observation,
                                         tickTime,
-                                        () -> !unbounded && ScanCandidateSourceFactory.this.budget.isExceeded(
-                                                metricsOwnerKey, budgetStart),
+                                        () -> !unbounded && ScanCandidateSourceFactory.this.budget.isExceeded(budgetStart),
                                         preFilter,
                                         unbounded,
                                         () -> unbounded || ScanCandidateSourceFactory.this.budget.tryAdvance()
                                 );
-                                if (!session.belongsTo(ScanCandidateSourceFactory.this.runtimeEpoch)
-                                        || session.sourceRevision() != sourceRevision) {
+                                if (!isValid()) {
                                     break;
                                 }
                                 if (candidate == null) {
@@ -188,12 +192,13 @@ final class ScanCandidateSourceFactory {
                                 if (this.emitted.add(ScanCache.key(pos))) {
                                     metrics.acceptedTargets++;
                                     this.next = pos;
+                                    session.prefetch(pos);
                                     return;
                                 }
                             }
                         } finally {
                             if (!unbounded) {
-                                ScanCandidateSourceFactory.this.budget.record(metricsOwnerKey, metrics, budgetStart);
+                                ScanCandidateSourceFactory.this.budget.record(metrics, budgetStart);
                             }
                             metrics.timing.finish(metricsOwnerKey, Stage.CANDIDATE_LOOKUP, lookupStart);
                         }
@@ -225,6 +230,7 @@ final class ScanCandidateSourceFactory {
                             throw new NoSuchElementException("scan candidate source is exhausted");
                         }
                         BlockPos result = this.next;
+                        session.prefetch(null);
                         this.next = null;
                         this.prepared = false;
                         if (!session.hasPendingSource(tickTime)) {
@@ -239,27 +245,5 @@ final class ScanCandidateSourceFactory {
 
     private int getScanLimit(int scanGuardLimit) {
         return scanGuardLimit > 0 ? scanGuardLimit : Integer.MAX_VALUE;
-    }
-
-    private static PrinterBox enclosingBox(List<PrinterBox> boxes) {
-        PrinterBox result = null;
-        for (PrinterBox box : boxes) {
-            if (box == null) {
-                continue;
-            }
-            if (result == null) {
-                result = box;
-                continue;
-            }
-            result = new PrinterBox(
-                    Math.min(result.minX, box.minX),
-                    Math.min(result.minY, box.minY),
-                    Math.min(result.minZ, box.minZ),
-                    Math.max(result.maxX, box.maxX),
-                    Math.max(result.maxY, box.maxY),
-                    Math.max(result.maxZ, box.maxZ)
-            );
-        }
-        return result;
     }
 }

@@ -2,10 +2,10 @@ package me.aleksilassila.litematica.printer.gui;
 
 import com.google.common.collect.ImmutableList;
 import fi.dy.masa.malilib.config.IConfigBase;
+import fi.dy.masa.malilib.gui.GuiBase;
 import fi.dy.masa.malilib.gui.GuiConfigsBase;
 import fi.dy.masa.malilib.gui.button.ButtonBase;
 import fi.dy.masa.malilib.gui.button.ButtonGeneric;
-import fi.dy.masa.malilib.gui.button.IButtonActionListener;
 import fi.dy.masa.malilib.gui.widgets.WidgetDropDownList;
 import fi.dy.masa.malilib.gui.widgets.WidgetListConfigOptions;
 import net.minecraft.client.gui.GuiGraphics;
@@ -31,6 +31,7 @@ public class ConfigUi extends GuiConfigsBase {
     private boolean rebuilding;
     private int visibilitySignature;
     private WorkspaceLayout layout;
+    private WidgetDropDownList<WorkspacePage> pagePicker;
 
     public ConfigUi(@Nullable Screen parent) {
         super(10, 50, Reference.MOD_ID, parent, Reference.GUI_TITLE + "   " + I18n.FREE_NOTICE.getName().getString());
@@ -53,7 +54,8 @@ public class ConfigUi extends GuiConfigsBase {
         this.rebuilding = true;
         try {
             this.flushPendingSettings();
-            WorkspaceLayout nextLayout = this.fullConfigList ? this.fullListLayout() : WorkspaceLayout.workspace(this.width, this.height);
+            WorkspaceLayout nextLayout = this.fullConfigList ? this.fullListLayout() :
+                    WorkspaceLayout.workspace(this.width, this.height, this.page == WorkspacePage.WORKBENCH);
             if (!nextLayout.equals(this.layout)) {
                 this.layout = nextLayout;
                 this.setListPosition(nextLayout.listX(), nextLayout.listY());
@@ -63,9 +65,12 @@ public class ConfigUi extends GuiConfigsBase {
             // Flush before clearing: both text edits and keybind listeners belong to the old controls.
             this.clearOptions();
             super.initGui();
+            this.pagePicker = null;
             if (this.fullConfigList) this.buildFullListTabs();
-            else this.buildNavigation();
-            this.buildPrintingDetailsControl();
+            else {
+                if (this.layout.sidebarWidth() == 0) this.buildPagePicker();
+                WorkspaceControls.build(this, this.layout, this.page, this.printingDetails);
+            }
             this.buildFooter();
             this.initialized = true;
             this.visibilitySignature = this.currentVisibilitySignature();
@@ -96,28 +101,26 @@ public class ConfigUi extends GuiConfigsBase {
     }
 
     void togglePrintingDetails() {
-        if (!this.hasPrintingDetailsControl()) return;
+        if (this.fullConfigList || this.page != WorkspacePage.WORKBENCH || !WorkspaceMode.PRINT.active()) return;
         this.flushPendingSettings();
         this.printingDetails = !this.printingDetails;
         this.reset();
     }
 
-    private boolean hasPrintingDetailsControl() {
-        return !this.fullConfigList && this.page == WorkspacePage.WORKBENCH && WorkspaceConfigModel.isPrintingActive();
-    }
-
-    private int printingDetailsControlWidth() {
-        return Math.min(132, this.layout.listWidth() / 2);
-    }
-
-    private void buildPrintingDetailsControl() {
-        if (!this.hasPrintingDetailsControl()) return;
-        int width = this.printingDetailsControlWidth();
-        int y = (this.layout.sidebarWidth() == 0 ? 66 : 46) - 4;
-        String label = text(this.printingDetails ? "less_printing" : "more_printing");
-        this.addButton(new ButtonGeneric(this.width - width - 8, y, width, 18,
-                fitText(label, width - 8, this::getStringWidth), label),
-                (button, mouseButton) -> this.togglePrintingDetails());
+    void changeWorkspaceSetting(Runnable change, boolean resetScroll) {
+        if (this.rebuilding) return;
+        this.rebuilding = true;
+        try {
+            this.flushPendingSettings();
+            // The mode callback can request a refresh synchronously. Rebuild once, after saving.
+            change.run();
+            WidgetListConfigOptions list = this.getListWidget();
+            list.markConfigsModified();
+            if (resetScroll) list.resetScrollbarPosition();
+        } finally {
+            this.rebuilding = false;
+        }
+        this.initGui();
     }
 
     private void flushPendingSettings() {
@@ -157,44 +160,41 @@ public class ConfigUi extends GuiConfigsBase {
                 this.getConfigWidth(), this, !this.fullConfigList);
     }
 
-    private void buildNavigation() {
-        if (this.layout.sidebarWidth() == 0) {
-            WidgetDropDownList<WorkspacePage> picker = new WidgetDropDownList<>(8, 42, this.width - 16, 18,
-                    Math.min(200, this.height - 80), 8, List.of(WorkspacePage.values()), WorkspacePage::title) {
-                @Override protected void setSelectedEntry(int index) {
-                    super.setSelectedEntry(index);
-                    if (this.selectedEntry != null) ConfigUi.this.selectPage(this.selectedEntry);
-                }
-            };
-            picker.setSelectedEntry(this.page);
-            this.addWidget(picker);
-        } else {
-            for (WorkspacePage entry : WorkspacePage.values()) {
-                int buttonWidth = this.layout.sidebarWidth() - 8;
-                ButtonGeneric button = new ButtonGeneric(12, this.layout.navigationY(entry), buttonWidth,
-                        this.layout.navigationButtonHeight(),
-                        fitText(entry.title(), buttonWidth - 8, this::getStringWidth), entry.description());
-                button.setRenderDefaultBackground(false);
-                this.addButton(button, (b, mouseButton) -> {
-                    if (entry != this.page) this.selectPage(entry);
-                });
+    WorkspaceLayout workspaceLayout() {
+        return this.layout;
+    }
+
+    private void buildPagePicker() {
+        this.pagePicker = new WidgetDropDownList<>(8, 42, this.layout.listWidth(), 18,
+                Math.min(200, this.height - 80), 8, List.of(WorkspacePage.values()), WorkspacePage::title) {
+            @Override protected void setSelectedEntry(int index) {
+                super.setSelectedEntry(index);
+                if (this.selectedEntry != null) ConfigUi.this.selectPage(this.selectedEntry);
             }
-        }
+        };
+        this.pagePicker.setSelectedEntry(this.page);
+        this.addWidget(this.pagePicker);
+    }
+
+    @Override
+    public boolean onMouseClicked(int mouseX, int mouseY, int button) {
+        // GuiBase dispatches to buttons first. An expanded popup must own clicks above the mode bar.
+        if (this.pagePicker != null && this.pagePicker.onMouseClicked(mouseX, mouseY, button)) return true;
+        return super.onMouseClicked(mouseX, mouseY, button);
     }
 
     private void buildFooter() {
         int y = this.layout.footerY();
         int buttonWidth = Math.min(124, (this.width - 88) / 2);
         String entry = text(this.fullConfigList ? "workspace" : "full_list");
-        this.addButton(new ButtonGeneric(8, y, buttonWidth, 20,
-                fitText(entry, buttonWidth - 8, this::getStringWidth), entry), (button, mouseButton) -> {
+        this.addButton(new WorkspaceButton(8, y, buttonWidth, 20, entry, WorkspaceButton.Style.NORMAL), (WorkspaceButton.Action) (button, mouseButton) -> {
             this.flushPendingSettings();
             this.fullConfigList = !this.fullConfigList;
             if (!this.fullConfigList) this.page = WorkspacePage.WORKBENCH;
             this.reset();
         });
-        this.addButton(new ButtonGeneric(this.width - 60, y, 52, 20, text("done")),
-                (button, mouseButton) -> this.closeGui(true));
+        this.addButton(new WorkspaceButton(this.width - 76, y, 68, 20, text("done"), WorkspaceButton.Style.SELECTED),
+                (WorkspaceButton.Action) (button, mouseButton) -> this.closeGui(true));
     }
 
     private WorkspaceLayout fullListLayout() {
@@ -226,51 +226,84 @@ public class ConfigUi extends GuiConfigsBase {
         }
     }
 
+    private GuiGraphics frame;
+
     @Override
-    protected void drawScreenBackground(int mouseX, int mouseY) {
-        if (this.initialized && this.visibilitySignature != this.currentVisibilitySignature()) this.initGui();
-        RenderUtils.drawRect(0, 0, this.width, this.height, 0xF0181C20);
-        // MaLiLib draws buttons before drawContents; opaque sidebar fills must precede them.
-        if (this.layout != null && !this.fullConfigList && this.layout.sidebarWidth() > 0) {
-            RenderUtils.drawRect(8, 42, this.layout.sidebarWidth(), this.layout.footerY() - 46, 0xFF14191C);
-            int rowY = this.layout.navigationY(this.page);
-            int rowHeight = this.layout.navigationButtonHeight();
-            RenderUtils.drawRect(12, rowY, this.layout.sidebarWidth() - 8, rowHeight, 0xFF304C43);
-            RenderUtils.drawRect(12, rowY, 2, rowHeight, 0xFFACD8CA);
+    public void render(GuiGraphics graphics, int mouseX, int mouseY, float partialTicks) {
+        this.frame = graphics;
+        try {
+            super.render(graphics, mouseX, mouseY, partialTicks);
+        } finally {
+            this.frame = null;
         }
     }
 
     @Override
+    protected void drawScreenBackground(int mouseX, int mouseY) {
+        GuiGraphics ctx = this.frame;
+        // A shortcut may contain several keystrokes. Never tear down its editor between them.
+        if (this.initialized && this.activeKeybindButton == null
+                && this.visibilitySignature != this.currentVisibilitySignature()) this.initGui();
+        fillRect(ctx, 0, 0, this.width, this.height, 0xFA1E1E21);
+        fillRect(ctx, 0, 0, this.width, 42, 0xFF161618);
+        if (this.layout == null) return;
+        fillRect(ctx, 0, this.layout.footerY() - 4, this.width, 32, 0xFF161618);
+        // MaLiLib draws buttons before drawContents. Keep opaque fills behind them.
+        if (!this.fullConfigList) WorkspaceControls.drawSidebar(this, ctx, this.layout, this.page);
+    }
+
+    @Override
     protected void drawTitle(GuiGraphics ctx, int mouseX, int mouseY, float partialTicks) {
-        this.drawString(ctx, fitText(Reference.GUI_TITLE, this.width - 16, this::getStringWidth), 8, 9, 0xFFE9EDF0);
-        int noticeWidth = this.width - 16;
-        this.drawString(ctx, fitText(I18n.FREE_NOTICE.getName().getString(), noticeWidth, this::getStringWidth),
-                8, 27, 0xFFADB5BD);
+        int titleWidth = this.fullConfigList || this.layout == null ? this.width - 16 : this.layout.searchX() - 14;
+        drawText(ctx, this, fitText(Reference.GUI_TITLE, titleWidth, this::getStringWidth), 8, 9, 0xFFF0EFF2);
+        drawText(ctx, this, fitText(I18n.FREE_NOTICE.getName().getString(), this.width - 16, this::getStringWidth),
+                8, 27, 0xFFB3B3BA);
     }
 
     @Override
     public void drawContents(GuiGraphics ctx, int mouseX, int mouseY, float partialTicks) {
         if (this.layout != null && !this.fullConfigList) {
-            int y = this.layout.sidebarWidth() == 0 ? 66 : 46;
-            int x = this.layout.listX() + 3;
             WidgetListConfigOptions list = this.getListWidget();
             boolean searching = list != null && list.getSearchBarWidget() != null && list.getSearchBarWidget().hasFilter();
-            int headingWidth = this.layout.listWidth() - 8;
-            if (this.hasPrintingDetailsControl()) headingWidth -= this.printingDetailsControlWidth() + 8;
-            this.drawString(ctx, fitText(searching ? text("search_results") : this.page.title(),
-                    headingWidth, this::getStringWidth), x, y, 0xFFB8E0D3);
-            this.drawString(ctx, fitText(searching ? text("search_scope") : this.page.description(),
-                    headingWidth, this::getStringWidth), x, y + 14, 0xFFADB5BD);
+            boolean bench = this.page == WorkspacePage.WORKBENCH;
+            int x = this.layout.listX() + 3;
+            int y = this.layout.headingY();
+            int end = bench ? this.layout.typeX() : this.layout.right();
+            if (bench && WorkspaceMode.PRINT.active()) end -= this.layout.detailsWidth() + 6;
+            String heading = bench ? Configs.Core.WORK_MODE_TYPE.getConfigGuiDisplayName() : this.page.title();
+            if (!bench && !searching) {
+                String mode = WorkspaceMode.multi() ? Configs.Core.WORK_MODE.getOptionListValue().getDisplayName()
+                        : Configs.Core.WORK_MODE_TYPE.getOptionListValue().getDisplayName();
+                String current = text("current_mode") + "  " + mode;
+                int left = end - this.getStringWidth(current);
+                if (left > x + this.getStringWidth(heading) + 8) drawText(ctx, this, current, left, y + 1, 0xFFB3B3BA);
+            }
+            drawText(ctx, this, fitText(searching ? text("search_results") : heading, end - x - 4,
+                    this::getStringWidth), x, y + (bench ? 5 : 1), 0xFFF0EFF2);
+            if (!bench) {
+                drawText(ctx, this, fitText(searching ? text("search_scope") : this.page.description(),
+                        end - x - 4, this::getStringWidth), x, y + 13, 0xFFB3B3BA);
+            }
         }
         super.drawContents(ctx, mouseX, mouseY, partialTicks);
     }
 
     private int currentVisibilitySignature() {
-        int signature = Objects.hash(Configs.Core.WORK_MODE.getOptionListValue(), Configs.Core.WORK_MODE_TYPE.getOptionListValue(),
+        int signature = Objects.hash(Configs.Core.WORK_SWITCH.getBooleanValue(), Configs.Core.WORK_MODE.getOptionListValue(),
+                Configs.Core.WORK_MODE_TYPE.getOptionListValue(),
                 Configs.Core.PRINT.getBooleanValue(), Configs.Core.MINE.getBooleanValue(), Configs.Core.FILL.getBooleanValue(),
                 Configs.Core.COVER.getBooleanValue(), Configs.Core.FLUID.getBooleanValue(), Configs.Hotkeys.BEDROCK.getBooleanValue());
+        if (!this.fullConfigList) signature = signature * 31 + Configs.Core.WORK_SWITCH.getKeybind().getKeys().hashCode();
         for (IConfigBase config : Configs.OPTIONS) signature = signature * 31 + (ConfigMetadata.isVisible(config) ? 1 : 0);
         return signature;
+    }
+
+    static void fillRect(GuiGraphics ctx, int x, int y, int width, int height, int color) {
+        ctx.fill(x, y, x + width, y + height, color);
+    }
+
+    static void drawText(GuiGraphics ctx, GuiBase screen, String text, int x, int y, int color) {
+        screen.drawString(ctx, text, x, y, color);
     }
 
     static String text(String key) {
@@ -299,6 +332,8 @@ public class ConfigUi extends GuiConfigsBase {
         ImmutableList.Builder<ConfigOptionWrapper> builder = ImmutableList.builder();
         if (!this.fullConfigList) {
             for (WorkspaceConfigModel.Section section : WorkspaceConfigModel.sections(this.page, this.printingDetails)) {
+                // The workbench renders this group's live options as direct buttons above the list.
+                if (this.page == WorkspacePage.WORKBENCH && section.key().equals("state")) continue;
                 builder.add(new ConfigOptionWrapper(I18n.of("ui.group." + section.key()).getName().getString()));
                 section.configs().forEach(config -> builder.add(new ConfigOptionWrapper(config)));
             }
@@ -358,7 +393,7 @@ public class ConfigUi extends GuiConfigsBase {
         }
     }
 
-    public record ButtonListener(Tab tab, ConfigUi parent) implements IButtonActionListener {
+    public record ButtonListener(Tab tab, ConfigUi parent) implements WorkspaceButton.Action {
         @Override
         public void actionPerformedWithButton(ButtonBase button, int mouseButton) {
             this.parent.selectTab(this.tab);

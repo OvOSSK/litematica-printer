@@ -14,11 +14,7 @@ public final class BedrockTargetBlocks {
         if (state.isAir()) {
             return false;
         }
-        if (state.is(Blocks.BEDROCK)
-                || state.is(Blocks.OBSIDIAN)
-                || state.is(Blocks.CRYING_OBSIDIAN)
-                || state.is(Blocks.END_PORTAL_FRAME)
-                || state.is(Blocks.END_PORTAL)) {
+        if (state.is(Blocks.BEDROCK)) {
             return true;
         }
         for (String rule : Configs.Bedrock.BEDROCK_WHITELIST.getStrings()) {

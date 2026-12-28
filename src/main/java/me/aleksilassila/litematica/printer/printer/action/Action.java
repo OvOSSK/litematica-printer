@@ -20,6 +20,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
+import java.util.function.BiPredicate;
 import java.util.function.Predicate;
 import net.minecraft.world.item.ItemStack;
 
@@ -61,7 +62,7 @@ public class Action {
     protected ItemStack requiredCreativeStack;
 
     public Action() {
-        this.sides = createDefaultSides();
+        this.sides = zeroOffsets(DEFAULT_SIDE_ORDER);
         this.customSides = false;
     }
 
@@ -98,7 +99,7 @@ public class Action {
 
     public @NotNull Map<Direction, Vec3> getSides() {
         if (this.sides == null) {
-            this.sides = createDefaultSides();
+            this.sides = zeroOffsets(DEFAULT_SIDE_ORDER);
         }
         return this.sides;
     }
@@ -112,7 +113,7 @@ public class Action {
         for (Direction.Axis a : axis) {
             for (Direction d : DEFAULT_SIDE_ORDER) {
                 if (d.getAxis() == a) {
-                    sides.put(d, new Vec3(0, 0, 0));
+                    sides.put(d, Vec3.ZERO);
                 }
             }
         }
@@ -121,6 +122,7 @@ public class Action {
         return this;
     }
 
+    /** Offsets use world axes relative to each clicked face center (half-block units). */
     public Action setSides(Map<Direction, Vec3> sides) {
         this.sides = copySidesInDefaultOrder(sides);
         this.customSides = true;
@@ -135,19 +137,26 @@ public class Action {
     }
 
     public Action setSides(Direction... directions) {
-        Map<Direction, Vec3> sides = new LinkedHashMap<>();
-        for (Direction d : directions) {
-            sides.put(d, new Vec3(0, 0, 0));
-        }
-        this.sides = sides;
+        this.sides = zeroOffsets(directions);
         this.customSides = true;
         return this;
     }
 
-    @SuppressWarnings("SequencedCollectionMethodCanBeUsed")
     public @Nullable Direction getValidSide(ClientLevel world, BlockPos pos) {
+        return getValidSide(world, pos, null);
+    }
+
+    public @Nullable Direction getValidSide(ClientLevel world, BlockPos pos, @Nullable LocalPlayer reachFrom) {
+        return findValidSide(world, pos, reachFrom == null ? null
+                : (support, face) -> me.aleksilassila.litematica.printer.utils.minecraft.PlayerUtils.isWithinBlockInteractionRange(reachFrom, support, 1.0));
+    }
+
+    /** Apply any hit restriction while choosing the support, so a later face can still win. */
+    @SuppressWarnings("SequencedCollectionMethodCanBeUsed")
+    public @Nullable Direction findValidSide(ClientLevel world, BlockPos pos,
+                                              @Nullable BiPredicate<BlockPos, Direction> reachable) {
         List<Direction> orderedSides = getOrderedSides();
-        if (Configs.Print.PLACE_IN_AIR.getBooleanValue() && !this.requiresSupport) {
+        if (!clicksSupportBlock()) {
             return orderedSides.isEmpty() ? null : orderedSides.get(0);
         }
         if (!this.customSides) {
@@ -157,8 +166,9 @@ public class Action {
         BlockState currentState = world.getBlockState(pos);
         for (Direction side : orderedSides) {
             BlockPos neighborPos = pos.relative(side);
+            if (reachable != null && !reachable.test(neighborPos, side.getOpposite())) continue;
             BlockState neighborState = world.getBlockState(neighborPos);
-            if (PrinterUtils.canBeClicked(world, neighborPos) && !BlockUtils.isReplaceable(neighborState)) {
+            if (isUsableSupport(world, neighborPos, neighborState)) {
                 if (firstValidSide == null) {
                     firstValidSide = side;
                 }
@@ -169,6 +179,10 @@ public class Action {
             }
         }
         return firstValidSide;
+    }
+
+    public static boolean isUsableSupport(ClientLevel world, BlockPos pos, BlockState state) {
+        return PrinterUtils.canBeClicked(world, pos) && !BlockUtils.isReplaceable(state);
     }
 
     private static void sortSidesByPlayerView(List<Direction> sides, BlockPos pos) {
@@ -218,6 +232,10 @@ public class Action {
         return this.setRequiresSupport(true);
     }
 
+    public boolean clicksSupportBlock() {
+        return this.requiresSupport || !Configs.Print.PLACE_IN_AIR.getBooleanValue();
+    }
+
     public Action setShift(boolean useShift) {
         this.shift = useShift;
         return this;
@@ -260,32 +278,14 @@ public class Action {
             @NotNull LocalPlayer player,
             @Nullable Item[] expectedItems
     ) {
-        if (Configs.Print.PLACE_IN_AIR.getBooleanValue() && !this.requiresSupport) {
-            return actionBroker.queueClick(
-                    blockPos,
-                    side.getOpposite(),
-                    getSides().get(side),
-                    useShift,
-                    1,
-                    expectedItems,
-                    ActionPort.ActionSource.PRINT
-            );
-        } else {
-            return actionBroker.queueClick(
-                    blockPos.relative(side),
-                    side.getOpposite(),
-                    getSides().get(side),
-                    useShift,
-                    1,
-                    expectedItems,
-                    ActionPort.ActionSource.PRINT
-            );
-        }
+        BlockPos target = clicksSupportBlock() ? blockPos.relative(side) : blockPos;
+        return actionBroker.queueClick(target, side.getOpposite(), getSides().get(side),
+                useShift, 1, expectedItems, ActionPort.ActionSource.PRINT);
     }
 
-    private static @NotNull Map<Direction, Vec3> createDefaultSides() {
+    private static @NotNull Map<Direction, Vec3> zeroOffsets(Direction[] directions) {
         Map<Direction, Vec3> sides = new LinkedHashMap<>();
-        for (Direction direction : DEFAULT_SIDE_ORDER) {
+        for (Direction direction : directions) {
             sides.put(direction, Vec3.ZERO);
         }
         return sides;

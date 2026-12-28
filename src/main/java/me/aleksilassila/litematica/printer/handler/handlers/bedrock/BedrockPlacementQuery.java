@@ -39,6 +39,12 @@ final class BedrockPlacementQuery {
         return state.is(Blocks.REDSTONE_TORCH) || state.is(Blocks.REDSTONE_WALL_TORCH);
     }
 
+    /** Membership test for the same 12 positions without building a list for each pair. */
+    static boolean inTorchRange(BlockPos piston, BlockPos torch) {
+        return torch != null && Math.abs(torch.getY() - piston.getY()) <= 1
+                && Math.abs(torch.getX() - piston.getX()) + Math.abs(torch.getZ() - piston.getZ()) == 1;
+    }
+
     static List<BlockPos> getTorchInfluencePositions(BlockPos pistonPos) {
         List<BlockPos> result = new ArrayList<>();
         for (int yOffset : new int[]{0, 1, -1}) {
@@ -110,10 +116,13 @@ final class BedrockPlacementQuery {
         BlockState anchorState = level.getBlockState(anchorPos);
         // The critical bundle breaks the base before placing its replacement. Its
         // head may still be visible here but will no longer be a server-side anchor.
-        if (anchorState.isAir() || anchorState.is(Blocks.PISTON_HEAD) || BlockUtils.isReplaceable(anchorState)) {
+        if (anchorState.isAir() || anchorState.is(Blocks.PISTON_HEAD) || anchorState.is(Blocks.MOVING_PISTON)
+                || BlockUtils.isReplaceable(anchorState)) {
             return false;
         }
         return anchorState.isFaceSturdy(level, anchorPos, clickedFace)
-                || BlockUtils.canSupportCenter(level, anchorPos, clickedFace);
+                || BlockUtils.canSupportCenter(level, anchorPos, clickedFace)
+                // Pistons and slime can click a targeted block's outline even when it cannot support a torch.
+                || !anchorState.getShape(level, anchorPos).isEmpty() && BedrockTargetBlocks.isTargetBlock(anchorState);
     }
 }

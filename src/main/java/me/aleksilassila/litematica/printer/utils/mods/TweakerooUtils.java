@@ -13,7 +13,6 @@ import java.util.List;
 public class TweakerooUtils {
     private static @Nullable Object tweakToolSwitchEnum;
     private static @Nullable Object tweakSwapAlmostBrokenToolsEnum;
-    private static @Nullable Object disableBlockBreakCooldownConfig;
     private static @Nullable Method trySwitchToEffectiveToolMethod;
     private static @Nullable Method trySwapCurrentToolIfNearlyBrokenMethod;
     private static @Nullable Method getBooleanValueMethod;
@@ -32,11 +31,6 @@ public class TweakerooUtils {
             if (featureToggleClass != null) {
                 tweakToolSwitchEnum = loadField(featureToggleClass, "TWEAK_TOOL_SWITCH");
                 tweakSwapAlmostBrokenToolsEnum = loadField(featureToggleClass, "TWEAK_SWAP_ALMOST_BROKEN_TOOLS");
-            }
-
-            Class<?> disableConfigsClass = loadClass("fi.dy.masa.tweakeroo.config.Configs$Disable");
-            if (disableConfigsClass != null) {
-                disableBlockBreakCooldownConfig = loadField(disableConfigsClass, "DISABLE_BLOCK_BREAK_COOLDOWN");
             }
 
             Class<?> iConfigBooleanClass = loadClass("fi.dy.masa.malilib.config.IConfigBoolean");
@@ -110,7 +104,7 @@ public class TweakerooUtils {
     private static Class<?> loadClass(String name) {
         try {
             return Class.forName(name);
-        } catch (ReflectiveOperationException exception) {
+        } catch (ReflectiveOperationException | LinkageError exception) {
             logBindingWarning(name, exception);
             return null;
         }
@@ -120,13 +114,13 @@ public class TweakerooUtils {
     private static Object loadField(Class<?> owner, String name) {
         try {
             return owner.getField(name).get(null);
-        } catch (ReflectiveOperationException exception) {
+        } catch (ReflectiveOperationException | LinkageError exception) {
             logBindingWarning(owner.getName() + "." + name, exception);
             return null;
         }
     }
 
-    private static void logBindingWarning(String binding, Exception exception) {
+    private static void logBindingWarning(String binding, Throwable exception) {
         if (!bindingWarningLogged) {
             bindingWarningLogged = true;
             Reference.LOGGER.warn("Tweakeroo integration partially unavailable; missing {}. That optional capability is disabled", binding);
@@ -145,10 +139,6 @@ public class TweakerooUtils {
         return readBoolean(tweakSwapAlmostBrokenToolsEnum);
     }
 
-    public static boolean isDisableBlockBreakCooldownEnabled() {
-        return readBoolean(disableBlockBreakCooldownConfig);
-    }
-
     /**
      * 调用 Tweakeroo 的 InventoryUtils.trySwitchToEffectiveTool(BlockPos pos) 静态方法。
      * 只有在 Tweakeroo 存在且方法被成功加载时才执行。
@@ -161,7 +151,7 @@ public class TweakerooUtils {
         try {
             trySwitchToEffectiveToolMethod.invoke(null, pos);
         } catch (Exception e) {
-            e.printStackTrace();
+            logBindingWarning("InventoryUtils.trySwitchToEffectiveTool", e);
         }
     }
 
@@ -172,13 +162,16 @@ public class TweakerooUtils {
         try {
             trySwapCurrentToolIfNearlyBrokenMethod.invoke(null);
         } catch (Exception e) {
-            e.printStackTrace();
+            logBindingWarning("InventoryUtils.trySwapCurrentToolIfNearlyBroken", e);
         }
     }
 
     public static boolean isCurrentToolUnsafe(@Nullable ItemStack stack) {
-        if (stack == null || stack.isEmpty() || !stack.isDamageableItem()
-                || !isSwapAlmostBrokenToolsEnabled()) {
+        return isSwapAlmostBrokenToolsEnabled() && isAtSwapThreshold(stack);
+    }
+
+    public static boolean isAtSwapThreshold(@Nullable ItemStack stack) {
+        if (stack == null || stack.isEmpty() || !stack.isDamageableItem()) {
             return false;
         }
         int remainingDurability = stack.getMaxDamage() - stack.getDamageValue();

@@ -1,5 +1,6 @@
 package me.aleksilassila.litematica.printer.runtime;
 
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEpoch;
 import me.aleksilassila.litematica.printer.core.diagnostics.RuntimeTiming;
 import me.aleksilassila.litematica.printer.core.diagnostics.RuntimeTiming.Stage;
@@ -24,8 +25,8 @@ import me.aleksilassila.litematica.printer.utils.mods.QuickShulkerBridge;
 import me.aleksilassila.litematica.printer.integration.inventory.InventoryProvider;
 import me.aleksilassila.litematica.printer.integration.inventory.MaterialRequestCoordinator;
 import me.aleksilassila.litematica.printer.integration.inventory.PlayerInventoryProvider;
-import me.aleksilassila.litematica.printer.integration.inventory.ChestTrackerAdapter;
 import me.aleksilassila.litematica.printer.integration.inventory.TakeItOutAdapter;
+import me.aleksilassila.litematica.printer.utils.mods.TakeItOutUtils;
 import me.aleksilassila.litematica.printer.integration.litematica.LitematicaAdapter;
 import me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerAdapter;
 import me.aleksilassila.litematica.printer.integration.tweakeroo.TweakerooAdapter;
@@ -36,11 +37,15 @@ import me.aleksilassila.litematica.printer.integration.inventory.StrippableBlock
 import me.aleksilassila.litematica.printer.integration.voidwarehouse.VoidWarehouseRestockAdapter;
 import me.aleksilassila.litematica.printer.integration.voidwarehouse.VoidWarehouseReturnController;
 import net.minecraft.client.Minecraft;
+import net.minecraft.world.item.Item;
 import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.render.OperationHighlights;
+import me.aleksilassila.litematica.printer.guide.guides.LeavesGuide;
 import me.aleksilassila.litematica.printer.guide.guides.RailGuide;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Owns the active client runtime and is the only platform tick entry point.
@@ -68,9 +73,8 @@ public final class PrinterRuntime {
     private final InteractionUtils interactionUtils;
     private final MissingMaterialTracker missingMaterials;
     private final HudStatsManager hudStats;
-    private final me.aleksilassila.litematica.printer.render.OperationHighlights operationHighlights;
+    private final OperationHighlights operationHighlights;
     private final QuickShulkerAdapter quickShulkerAdapter;
-    private final ChestTrackerAdapter chestTrackerAdapter;
     private final InventorySwitchGuard inventorySwitchGuard;
     private final InventoryMessageCooldown inventoryMessageCooldown;
     private final LitematicaAdapter litematica;
@@ -83,7 +87,7 @@ public final class PrinterRuntime {
 
     public PrinterRuntime() {
         Minecraft client = Minecraft.getInstance();
-        this.operationHighlights = new me.aleksilassila.litematica.printer.render.OperationHighlights();
+        this.operationHighlights = new OperationHighlights();
         this.scope.register(this.operationHighlights);
         this.scope.register(this.diagnostics);
         this.cooldownUtils = new CooldownUtils();
@@ -97,13 +101,10 @@ public final class PrinterRuntime {
         this.scope.register(this.actionBroker);
         this.inventorySwitchGuard = new InventorySwitchGuard(client, this::currentTick);
         this.scope.register(new InventorySwitchRuntime(this.inventorySwitchGuard));
+        this.events.subscribe(this.inventorySwitchGuard.printInventory()::onRuntimeEvent);
         this.tweakeroo = new TweakerooAdapter();
         this.toolSwitchService = new ToolSwitchService(client, this.tweakeroo, this.inventorySwitchGuard);
-        this.events.subscribe(event -> {
-            if (event instanceof RuntimeEvent.InventorySynchronized synchronizedInventory) {
-                this.toolSwitchService.onInventorySynchronized(synchronizedInventory.connection());
-            }
-        });
+        this.events.subscribe(this.toolSwitchService::onRuntimeEvent);
         this.strippableBlocks = new StrippableBlockAdapter();
         this.inventoryMessageCooldown = new InventoryMessageCooldown();
         this.scope.register(this.inventoryMessageCooldown);
@@ -111,16 +112,17 @@ public final class PrinterRuntime {
         this.scope.register(this.scanEngine);
         this.inventoryAvailability = new InventoryAvailabilityTracker();
         this.scope.register(this.inventoryAvailability);
-        this.interactionUtils = new InteractionUtils();
+        this.interactionUtils = new InteractionUtils(this.scanEngine.fluidContainment()::invalidate);
         this.scope.register(this.interactionUtils);
         this.missingMaterials = new MissingMaterialTracker();
         this.scope.register(this.missingMaterials);
         this.hudStats = new HudStatsManager(client, this::currentTick);
         this.scope.register(this.hudStats);
         this.quickShulkerAdapter = new QuickShulkerAdapter(this.actionBroker);
+        this.events.subscribe(event -> {
+            if (event instanceof RuntimeEvent.InventorySynchronized) this.quickShulkerAdapter.onInventorySynchronized();
+        });
         this.scope.register(this.quickShulkerAdapter);
-        this.chestTrackerAdapter = new ChestTrackerAdapter(this.actionBroker);
-        this.scope.register(this.chestTrackerAdapter);
         this.containerSync = new me.aleksilassila.litematica.printer.integration.containersync.ContainerSyncController(this);
         this.scope.register(this.containerSync);
         // 必须晚于 inventorySwitchGuard（两个 supplier 都会用到它）。
@@ -129,7 +131,7 @@ public final class PrinterRuntime {
         this.warehouseReturn = new VoidWarehouseReturnController(
                 client,
                 this::isPrinterWorkingForWarehouse,
-                this.inventorySwitchGuard::isWaiting,
+                this::isInventoryBusyForWarehouseReturn,
                 this::warehouseRequestedItems);
         this.scope.register(this.warehouseReturn);
         this.modules = new FeatureModuleSet(this);
@@ -189,7 +191,7 @@ public final class PrinterRuntime {
         return this.hudStats;
     }
 
-    public me.aleksilassila.litematica.printer.render.OperationHighlights operationHighlights() {
+    public OperationHighlights operationHighlights() {
         return this.operationHighlights;
     }
 
@@ -197,8 +199,9 @@ public final class PrinterRuntime {
         return this.quickShulkerAdapter;
     }
 
-    public ChestTrackerAdapter chestTrackerAdapter() {
-        return this.chestTrackerAdapter;
+    public Set<Item> takePrintSpaceWaits() {
+        return this.quickShulkerAdapter != null && Configs.Placement.QUICK_SHULKER.getBooleanValue()
+                ? this.quickShulkerAdapter.takePrintSpaceWaits() : Set.of();
     }
 
     public InventorySwitchGuard inventorySwitchGuard() {
@@ -239,16 +242,19 @@ public final class PrinterRuntime {
             // AVAILABLE/PENDING provider. Changing the order changes user-visible pickup priority.
             List<InventoryProvider> providers = new ArrayList<>();
             providers.add(new PlayerInventoryProvider(Minecraft.getInstance()));
-            providers.add(new TakeItOutAdapter(this.actionBroker));
+            if (TakeItOutUtils.isLoaded()) providers.add(new TakeItOutAdapter());
             VoidWarehouseRestockAdapter warehouseRestock = new VoidWarehouseRestockAdapter(this.actionBroker);
             warehouseRestock.attachReturnController(this.warehouseReturn);
             providers.add(warehouseRestock);
             providers.add(this.quickShulkerAdapter);
-            providers.add(this.chestTrackerAdapter);
             this.materialRequests = new MaterialRequestCoordinator(List.copyOf(providers));
             this.scope.register(this.materialRequests);
         }
         return this.materialRequests;
+    }
+
+    public boolean hasPendingMaterialRequest() {
+        return this.materialRequests != null && this.materialRequests.isBusy();
     }
 
     /**
@@ -260,6 +266,11 @@ public final class PrinterRuntime {
      */
     private boolean isPrinterWorkingForWarehouse() {
         return Configs.Core.WORK_SWITCH.getBooleanValue();
+    }
+
+    private boolean isInventoryBusyForWarehouseReturn() {
+        // Between synced containers the inventory menu is active, but the batch still needs its materials.
+        return this.containerSync.isActive() || this.inventorySwitchGuard.isWaiting();
     }
 
     /**
@@ -280,20 +291,20 @@ public final class PrinterRuntime {
         try {
             Object currentLevel = client.level;
             Object currentConnection = client.getConnection();
-            this.currentTick = currentLevel == null ? Long.MIN_VALUE : client.level.getGameTime();
             if (currentLevel != this.levelIdentity || currentConnection != this.connectionIdentity) {
                 this.levelIdentity = currentLevel;
                 this.connectionIdentity = currentConnection;
                 this.reset("client_scope_changed");
             }
+            this.currentTick = currentLevel == null ? Long.MIN_VALUE : client.level.getGameTime();
 
             this.modules.synchronizeActivation();
             this.cooldownUtils.tick();
             long materialStart = this.timing.start();
             try {
+                this.inventorySwitchGuard.printInventory().tick();
                 this.containerSync.tick();
                 QuickShulkerBridge.onTick();
-                this.chestTrackerAdapter.tick();
                 if (this.materialRequests != null) {
                     this.materialRequests.tick();
                     this.quickShulkerAdapter.clearExternalRequestIfIdle(this.materialRequests.isBusy());
@@ -304,26 +315,28 @@ public final class PrinterRuntime {
             long miningStart = this.timing.start();
             try {
                 this.interactionUtils.preprocess();
-                RailGuide.tickRepairState(client.level, this.litematica.schematicWorld());
+                var schematic = this.litematica.schematicWorld();
+                RailGuide.tickRepairState(client.level, schematic);
+                LeavesGuide.tickRepairs(client.level, schematic);
                 this.interactionUtils.onTick();
             } finally {
                 this.timing.finish("runtime", Stage.MINING_TICK, miningStart);
             }
             this.modules.tick();
-            if (Configs.Highlight.ENABLED.getBooleanValue()) {
-                var previews = new java.util.ArrayList<me.aleksilassila.litematica.printer.render.OperationHighlights.Preview>();
-                if (Configs.Highlight.NEXT_ENABLED.getBooleanValue()) {
-                    for (var module : this.modules.values()) {
-                        var preview = module.nextIterationPreview();
-                        if (preview != null) previews.add(preview);
-                    }
+            if (!Configs.Highlight.ENABLED.getBooleanValue()) this.operationHighlights.clearHistory();
+            if (Configs.Highlight.NEXT_ENABLED.getBooleanValue()) {
+                var previews = new ArrayList<OperationHighlights.Preview>();
+                for (var module : this.modules.values()) {
+                    var preview = module.nextIterationPreview();
+                    if (preview != null) previews.add(preview);
                 }
                 this.operationHighlights.setPreviews(previews);
             } else {
-                this.operationHighlights.clear();
+                this.operationHighlights.setPreviews(List.of());
             }
             // 放在最后：这一 tick 的取料/放置都已结算，看到的是背包的最终状态。
             this.warehouseReturn.tick();
+            if (this.timing.enabled()) this.bedrockEngine.recordProfileTick();
         } finally {
             this.diagnostics.tickCompleted(this.epoch, tickStart);
         }
@@ -341,6 +354,7 @@ public final class PrinterRuntime {
             this.disconnectedConnection = sourceConnection;
             this.reset("disconnect");
             RailGuide.clearRepairState();
+            LeavesGuide.clearRepairState();
             if (Configs.Core.AUTO_DISABLE_PRINTER.getBooleanValue() && Configs.Core.WORK_SWITCH.getBooleanValue()) {
                 Configs.Core.WORK_SWITCH.setBooleanValue(false);
             }
@@ -359,6 +373,10 @@ public final class PrinterRuntime {
         try {
             RuntimeEpoch previous = this.epoch;
             this.epoch = previous.next();
+            if (PrinterDebug.ENABLED) {
+                PrinterDebug.resetSamples();
+                PrinterDebug.log("session epoch={} reason={}", this.epoch.value(), reason);
+            }
             this.currentTick = Long.MIN_VALUE;
             RuntimeEvent.EpochChanged event = new RuntimeEvent.EpochChanged(previous, this.epoch, reason);
             this.scope.changeEpoch(event);

@@ -1,17 +1,21 @@
 package me.aleksilassila.litematica.printer.handler;
 
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeComponent;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
 import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import org.jetbrains.annotations.Nullable;
 
 import java.util.EnumMap;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.function.BiPredicate;
 import java.util.function.LongSupplier;
 
 public final class HudStatsManager implements RuntimeComponent {
@@ -45,11 +49,6 @@ public final class HudStatsManager implements RuntimeComponent {
     }
 
     public void resetAll() {
-        this.printConfirmationTracker.clear();
-        this.pendingMineTargets.clear();
-        this.pendingFillTargets.clear();
-        this.pendingFluidTargets.clear();
-        this.pendingCoverTargets.clear();
         for (Mode mode : Mode.values()) {
             this.resetMode(mode);
         }
@@ -78,23 +77,88 @@ public final class HudStatsManager implements RuntimeComponent {
     }
 
     public void recordFailure(Mode mode, String reason) {
-        this.stats.get(mode).recordFailure(reason);
+        ModeStats stats = this.stats.get(mode);
+        stats.recordFailure(reason);
+        if (PrinterDebug.ENABLED && stats.failureLog.sample()) PrinterDebug.log("feature={} failed reason={}", mode, reason);
     }
 
     public void recordDeferred(Mode mode, String reason) {
-        this.stats.get(mode).recordDeferred(reason);
+        ModeStats stats = this.stats.get(mode);
+        stats.recordDeferred(reason);
+        if (PrinterDebug.ENABLED && stats.waitLog.sample()) PrinterDebug.log("feature={} deferred reason={}", mode, reason);
     }
 
     public void recordStatus(Mode mode, String reason) {
-        this.stats.get(mode).recordStatus(reason);
+        ModeStats stats = this.stats.get(mode);
+        stats.recordStatus(reason);
+        if (PrinterDebug.ENABLED && !HudStatus.RUNNING.equals(reason) && !HudStatus.IDLE.equals(reason) && stats.waitLog.sample()) {
+            PrinterDebug.log("feature={} status={}", mode, reason);
+        }
     }
 
     public void trackExpectedBlockState(Mode mode, BlockPos pos, BlockState expectedState) {
+        this.trackExpectedBlockState(mode, pos, expectedState, null);
+    }
+
+    public void trackExpectedBlockState(Mode mode, BlockPos pos, BlockState expectedState, @Nullable Object owner) {
+        this.trackExpectedBlockState(mode, pos, expectedState, owner, false);
+    }
+
+    public void trackExpectedBlockState(Mode mode, BlockPos pos, BlockState expectedState,
+                                        @Nullable Object owner, boolean initialPlacement) {
+        this.trackExpectedBlockState(mode, pos, expectedState, owner, initialPlacement, 0);
+    }
+
+    public void trackExpectedBlockState(Mode mode, BlockPos pos, BlockState expectedState,
+                                        @Nullable Object owner, boolean initialPlacement, int sequence) {
         if (mode != Mode.PRINT || pos == null || expectedState == null) {
             return;
         }
         long now = this.tickClock.getAsLong();
-        this.printConfirmationTracker.track(pos, expectedState, now, DEFAULT_CONFIRM_TIMEOUT_TICKS);
+        this.printConfirmationTracker.track(pos, expectedState, now, DEFAULT_CONFIRM_TIMEOUT_TICKS, owner, initialPlacement, sequence);
+    }
+
+    public @Nullable BlockState confirmedDeviceTarget(BlockPos pos) {
+        return this.printConfirmationTracker.confirmedDeviceTarget(pos, this.tickClock.getAsLong());
+    }
+
+    public @Nullable BlockPos findUnscheduledContinuation(BiPredicate<BlockPos, BlockState> eligible) {
+        return this.printConfirmationTracker.findUnscheduledContinuation(eligible);
+    }
+
+    public boolean matchesUnscheduledContinuation(BlockPos pos, BlockState actual) {
+        return this.printConfirmationTracker.matchesUnscheduledContinuation(pos, actual);
+    }
+
+    public void consumeContinuationPriority(BlockPos pos) {
+        this.printConfirmationTracker.consumeContinuationPriority(pos);
+    }
+
+    public void trackDiodeStep(BlockPos pos, BlockState goal, BlockState before, int sequence) {
+        this.printConfirmationTracker.trackDiodeStep(pos, goal, before, this.tickClock.getAsLong(), DEFAULT_CONFIRM_TIMEOUT_TICKS, sequence);
+    }
+
+    public void acknowledgeBlockAction(int sequence) {
+        this.printConfirmationTracker.acknowledge(sequence);
+    }
+
+    public void reconcilePrintPrediction(BlockPos pos, int sequence, BlockState authoritativeState) {
+        if (this.printConfirmationTracker.reconcile(pos, sequence, authoritativeState) == PrintConfirmationTracker.Resolution.MATCHED) {
+            this.stats.get(Mode.PRINT).recordConfirmedUnit(this.tickClock.getAsLong(), 1);
+        }
+    }
+
+    public boolean sentIntermediatePrintStepThisTick() {
+        return this.printConfirmationTracker.sentIntermediateThisTick(this.tickClock.getAsLong());
+    }
+
+    public boolean matchesConfirmedDeviceState(BlockPos pos, BlockState actual) {
+        return this.printConfirmationTracker.matchesConfirmedDeviceState(pos, actual, this.tickClock.getAsLong());
+    }
+
+    /** A late rejection must not discard another placement at the same coordinate. */
+    public void discardPrintPlacement(BlockPos pos, Object owner) {
+        this.printConfirmationTracker.discard(pos, owner);
     }
 
     public boolean isPrintPlacementPending(BlockPos pos) {
@@ -144,16 +208,6 @@ public final class HudStatsManager implements RuntimeComponent {
         this.flushConfirmedActions(now, FALLBACK_CONFIRM_CHECKS_PER_MODE);
     }
 
-    public void confirmBlockUpdate(BlockPos pos) {
-        if (pos == null) {
-            return;
-        }
-        if (this.client.level == null) {
-            return;
-        }
-        this.confirmBlockUpdate(pos, this.client.level.getBlockState(pos));
-    }
-
     public void confirmBlockUpdate(BlockPos pos, BlockState authoritativeState) {
         if (pos == null || authoritativeState == null) {
             return;
@@ -166,7 +220,7 @@ public final class HudStatsManager implements RuntimeComponent {
             this.stats.get(Mode.PRINT).recordConfirmedUnit(now, 1);
         }
 
-        if (authoritativeState.isAir() && this.pendingMineTargets.remove(pos) != null) {
+        if (isMineCleared(authoritativeState) && this.pendingMineTargets.remove(pos) != null) {
             this.stats.get(Mode.MINE).recordConfirmedUnit(now, 1);
         }
 
@@ -208,12 +262,18 @@ public final class HudStatsManager implements RuntimeComponent {
     private void flushExpiredPrintPlacements(long now, int maxChecks) {
         List<BlockPos> expired = this.printConfirmationTracker.expire(now, maxChecks);
         for (BlockPos pos : expired) {
+            if (PrinterDebug.PLACE_TIMEOUT.sample()) PrinterDebug.log("placement confirmation expired pos={} tick={}", pos, now);
             RuntimeAccess.get().scanEngine().invalidate(pos);
         }
     }
 
+    private static boolean isMineCleared(BlockState state) {
+        return state.isAir() || state.getBlock() instanceof LiquidBlock;
+    }
+
     private void flushConfirmedMineClears(Minecraft client, long now, int maxChecks) {
-        for (int checked = 0; checked < maxChecks && !this.pendingMineTargets.isEmpty(); checked++) {
+        int checks = Math.min(maxChecks, this.pendingMineTargets.size());
+        for (int checked = 0; checked < checks; checked++) {
             Iterator<Map.Entry<BlockPos, Long>> iterator = this.pendingMineTargets.entrySet().iterator();
             Map.Entry<BlockPos, Long> entry = iterator.next();
             BlockPos pos = entry.getKey();
@@ -222,7 +282,7 @@ public final class HudStatsManager implements RuntimeComponent {
             if (now > expireTick) {
                 continue;
             }
-            if (client.level.getBlockState(pos).isAir()) {
+            if (isMineCleared(client.level.getBlockState(pos))) {
                 this.stats.get(Mode.MINE).recordConfirmedUnit(now, 1);
             } else {
                 this.pendingMineTargets.put(pos, expireTick);
@@ -237,7 +297,8 @@ public final class HudStatsManager implements RuntimeComponent {
             Map<BlockPos, PendingStateChange> pendingTargets,
             int maxChecks
     ) {
-        for (int checked = 0; checked < maxChecks && !pendingTargets.isEmpty(); checked++) {
+        int checks = Math.min(maxChecks, pendingTargets.size());
+        for (int checked = 0; checked < checks; checked++) {
             Iterator<Map.Entry<BlockPos, PendingStateChange>> iterator = pendingTargets.entrySet().iterator();
             Map.Entry<BlockPos, PendingStateChange> entry = iterator.next();
             BlockPos pos = entry.getKey();
@@ -280,6 +341,8 @@ public final class HudStatsManager implements RuntimeComponent {
     }
 
     private static final class ModeStats {
+        private final PrinterDebug.Window waitLog = PrinterDebug.ENABLED ? new PrinterDebug.Window() : null;
+        private final PrinterDebug.Window failureLog = PrinterDebug.ENABLED ? new PrinterDebug.Window() : null;
         private final RollingCounter rateCounter = new RollingCounter();
         private final RollingCounter completedCounter = new RollingCounter();
         private final RollingCounter failureCounter = new RollingCounter();

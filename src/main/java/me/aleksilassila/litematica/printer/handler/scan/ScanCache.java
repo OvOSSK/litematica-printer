@@ -19,9 +19,13 @@ public final class ScanCache {
     private final ScanSessionStore sessions;
     private final RuntimeTiming timing;
     private final DirtyRegionTracker dirtyRegions;
+    private LocalBlockChanges localChanges;
     private final ScanBudget budget = new ScanBudget();
     private final SectionSnapshotStore snapshots = new SectionSnapshotStore();
     private final LocalSchematicTracker schematicSource = new LocalSchematicTracker();
+    private final me.aleksilassila.litematica.printer.utils.minecraft.FluidContainment fluidContainment = new me.aleksilassila.litematica.printer.utils.minecraft.FluidContainment();
+
+    public me.aleksilassila.litematica.printer.utils.minecraft.FluidContainment fluidContainment() { return fluidContainment; }
 
     private Object levelIdentity;
     private Object schematicIdentity;
@@ -29,6 +33,7 @@ public final class ScanCache {
     private long snapshotRevision;
     private long printSourceRevision;
     private long generationSequence;
+    private long worldTickTime = Long.MIN_VALUE;
     private long tickTime = Long.MIN_VALUE;
 
     public ScanCache() {
@@ -52,6 +57,7 @@ public final class ScanCache {
     public RuntimeTiming timing() { return this.timing; }
 
     public void clear() {
+        this.fluidContainment.clear();
         this.sessions.close();
         this.sessions.clearMetrics();
         this.schematicSource.clear();
@@ -59,10 +65,12 @@ public final class ScanCache {
         this.schematicIdentity = null;
         this.snapshotRevision = 0L;
         this.printSourceRevision++;
+        this.worldTickTime = Long.MIN_VALUE;
         this.tickTime = Long.MIN_VALUE;
         this.budget.reset();
         this.snapshots.clear();
         this.dirtyRegions.clear();
+        if (this.localChanges != null) this.localChanges.clear();
     }
 
     public record ScanMetrics(
@@ -101,30 +109,32 @@ public final class ScanCache {
                 | ((long) y & 0xFFFL);
     }
 
-    public void beginTick(ClientLevel level, WorldSchematic schematic, long tickTime, RuntimeEpoch epoch) {
-        if (this.levelIdentity == level && this.schematicIdentity == schematic
-                && this.tickTime == tickTime && this.runtimeEpoch.equals(epoch)) {
-            return;
-        }
-        if (!this.runtimeEpoch.equals(epoch) || this.levelIdentity != level || this.schematicIdentity != schematic
-                || tickTime < this.tickTime) {
+    public void beginTick(ClientLevel level, WorldSchematic schematic, long worldTickTime, RuntimeEpoch epoch) {
+        boolean scopeChanged = !this.runtimeEpoch.equals(epoch) || this.levelIdentity != level
+                || this.schematicIdentity != schematic;
+        if (!scopeChanged && this.worldTickTime == worldTickTime) return;
+        if (scopeChanged) {
+            this.fluidContainment.clear();
             this.sessions.close();
             this.sessions.clearMetrics();
             this.schematicSource.clear();
             this.dirtyRegions.clear();
+            if (this.localChanges != null) this.localChanges.clear();
             this.levelIdentity = level;
             this.schematicIdentity = schematic;
             this.runtimeEpoch = epoch;
             this.snapshotRevision++;
             this.printSourceRevision++;
             this.snapshots.clear();
+            this.budget.reset();
         }
-        if (this.tickTime != tickTime) {
-            this.sessions.resetMetrics();
-            this.sessions.collectComparisons();
-        }
-        this.tickTime = tickTime;
-        this.budget.beginTick(tickTime);
+        // A server time correction is one more scan tick in the same world, not a new pass.
+        this.tickTime = scopeChanged || this.worldTickTime == Long.MIN_VALUE ? worldTickTime
+                : this.tickTime + (worldTickTime > this.worldTickTime ? worldTickTime - this.worldTickTime : 1L);
+        this.worldTickTime = worldTickTime;
+        this.sessions.resetMetrics();
+        this.sessions.collectComparisons();
+        this.budget.beginTick(this.tickTime);
     }
 
     public ScanMetrics metricsFor(String ownerKey) {
@@ -136,8 +146,10 @@ public final class ScanCache {
             return;
         }
         this.snapshotRevision++;
+        this.fluidContainment.invalidate(pos);
         this.snapshots.invalidateWorld(pos);
         this.dirtyRegions.markDirty(pos);
+        if (this.localChanges != null) this.localChanges.block(pos);
         this.sessions.invalidate(pos);
     }
 
@@ -146,9 +158,16 @@ public final class ScanCache {
             return;
         }
         this.snapshotRevision++;
+        this.fluidContainment.invalidateChunk(chunkX, chunkZ);
         this.snapshots.invalidateChunk(chunkX, chunkZ, minY, maxY);
         this.dirtyRegions.markChunkDirty(chunkX, chunkZ, minY, maxY);
+        if (this.localChanges != null) this.localChanges.chunk(chunkX, chunkZ);
         this.sessions.invalidateChunk(chunkX, chunkZ);
+    }
+
+    LocalBlockChanges localChanges() {
+        if (this.localChanges == null) this.localChanges = new LocalBlockChanges();
+        return this.localChanges;
     }
 
     public long dirtyVersion() {
@@ -161,6 +180,10 @@ public final class ScanCache {
 
     public DirtyRegionTracker.DirtySnapshot dirtySnapshotAfter(long lastSeenVersion, @Nullable PrinterBox bounds) {
         return this.dirtyRegions.snapshotAfter(lastSeenVersion, bounds);
+    }
+
+    long reusableVersion(long lastSeenVersion, PrinterBox bounds) {
+        return this.dirtyRegions.reusableVersion(lastSeenVersion, bounds);
     }
 
     public void resetOwner(String ownerKey) {
@@ -184,7 +207,17 @@ public final class ScanCache {
 
     public ScanWorkSlice openWorkSlice(String ownerKey) {
         String metricsOwner = normalizeMetricsOwnerKey(ownerKey);
-        return this.budget.openSlice(metricsOwner, this.sessions.metrics(metricsOwner));
+        return this.budget.openSlice(this.sessions.metrics(metricsOwner));
+    }
+
+    Predicate<BlockPos> budgetClassification(String ownerKey, Predicate<BlockPos> classify) {
+        String owner = normalizeMetricsOwnerKey(ownerKey);
+        var metrics = this.sessions.metrics(owner);
+        return pos -> {
+            long start = this.budget.start();
+            try { return classify.test(pos); }
+            finally { this.budget.record(metrics, start); }
+        };
     }
 
     public Iterable<BlockPos> rawIterable(
@@ -302,6 +335,7 @@ public final class ScanCache {
                 this.schematicSource.observe(schematic, sourceBoxes, (chunkX, chunkZ) -> {
                     this.snapshotRevision++;
                     this.printSourceRevision++;
+                    this.fluidContainment.invalidateChunk(chunkX, chunkZ);
                     this.snapshots.invalidatePrintChunk(chunkX, chunkZ, -2048, 2047);
                     this.sessions.invalidatePrintChunk(chunkX, chunkZ);
                 });
@@ -328,7 +362,7 @@ public final class ScanCache {
                     unbounded
             );
         } finally {
-            if (!unbounded) this.budget.record(metricsOwnerKey, this.sessions.metrics(metricsOwnerKey), budgetStart);
+            if (!unbounded) this.budget.record(this.sessions.metrics(metricsOwnerKey), budgetStart);
             this.timing.finish(metricsOwnerKey, Stage.CANDIDATE_SETUP, setupStart);
         }
     }

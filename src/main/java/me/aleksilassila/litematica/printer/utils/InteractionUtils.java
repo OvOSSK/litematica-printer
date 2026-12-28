@@ -1,9 +1,11 @@
 package me.aleksilassila.litematica.printer.utils;
 
+import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import fi.dy.masa.malilib.config.IConfigOptionListEntry;
 import fi.dy.masa.malilib.util.restrictions.UsageRestriction;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.enums.ExcavateListMode;
+import me.aleksilassila.litematica.printer.feature.print.PrintPlanner;
 import me.aleksilassila.litematica.printer.mixin_extension.BlockBreakResult;
 import me.aleksilassila.litematica.printer.mixin_extension.MultiPlayerGameModeExtension;
 import me.aleksilassila.litematica.printer.interaction.MiningInteractionPort;
@@ -22,11 +24,13 @@ import net.minecraft.world.InteractionResult;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.phys.BlockHitResult;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.*;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeComponent;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
@@ -40,8 +44,14 @@ public final class InteractionUtils implements RuntimeComponent {
 
     private final BreakQueueState breakState = new BreakQueueState();
     private final Map<BlockPos, GuardedBreak> guardedBreaks = new HashMap<>();
+    private final Consumer<BlockPos> onBreakQueued;
 
     public InteractionUtils() {
+        this(pos -> {});
+    }
+
+    public InteractionUtils(Consumer<BlockPos> onBreakQueued) {
+        this.onBreakQueued = onBreakQueued;
     }
 
     public static InteractionUtils getRuntime() {
@@ -86,13 +96,14 @@ public final class InteractionUtils implements RuntimeComponent {
     }
 
     public void add(BlockPos pos) {
-        this.breakState.add(pos);
+        if (this.breakState.add(pos)) this.onBreakQueued.accept(pos);
     }
 
     /** Optional request validation and execution observation; ordinary queued breaks are unchanged. */
     public boolean add(BlockPos pos, BooleanSupplier stillNeeded, Runnable onStarted) {
         if (!this.breakState.add(pos)) return false;
         this.guardedBreaks.put(pos.immutable(), new GuardedBreak(stillNeeded, onStarted));
+        this.onBreakQueued.accept(pos);
         return true;
     }
 
@@ -102,7 +113,28 @@ public final class InteractionUtils implements RuntimeComponent {
 
     public void add(SchematicBlockContext ctx) {
         if (ctx == null) return;
-        this.add(ctx.blockPos);
+        // The queue may wait for a hand lease or a tool switch. Never transfer an
+        // earlier break decision to a replacement at the same coordinates.
+        BlockPos pos = ctx.blockPos.immutable();
+        this.add(pos, () -> stillNeedsPrintBreak(ctx, pos), () -> { });
+    }
+
+    private static boolean stillNeedsPrintBreak(SchematicBlockContext ctx, BlockPos pos) {
+        BlockState goal = ctx.requiredState;
+        var enabled = goal.isAir() ? Configs.Print.BREAK_EXTRA_BLOCK
+                : goal.is(ctx.currentState.getBlock()) ? Configs.Print.BREAK_WRONG_STATE_BLOCK
+                : Configs.Print.BREAK_WRONG_BLOCK;
+        if (!enabled.getBooleanValue() || ctx.client.level != ctx.level
+                || SchematicWorldHandler.getSchematicWorld() != ctx.schematic
+                || !ctx.level.hasChunk(pos.getX() >> 4, pos.getZ() >> 4)
+                || !ctx.repairAllowed.test(pos)
+                || !ctx.schematic.getBlockState(pos).equals(goal)
+                || !ctx.level.getBlockState(pos).equals(ctx.currentState)) return false;
+        if (Configs.Print.SKIP_WATERLOGGED_BLOCK.getBooleanValue()
+                && goal.hasProperty(BlockStateProperties.WATERLOGGED)
+                && goal.getValue(BlockStateProperties.WATERLOGGED)) return false;
+        return !Configs.Print.PRINT_SKIP.getBooleanValue() || !PrintPlanner.skipRequiredState(
+                goal, true, Configs.Print.PRINT_SKIP_LIST.getStrings().toArray(String[]::new));
     }
 
     public void preprocess() {
@@ -159,6 +191,9 @@ public final class InteractionUtils implements RuntimeComponent {
                 }
                 BlockBreakResult result = continueDestroyBlock(pos, Direction.DOWN);
                 this.observeBreakResult(pos, result);
+                if (result == BlockBreakResult.BLOCKED) {
+                    break;
+                }
                 if (result == BlockBreakResult.IN_PROGRESS) {
                     this.breakState.activePos(pos);
                     break;
@@ -182,9 +217,14 @@ public final class InteractionUtils implements RuntimeComponent {
                 this.breakState.clearActive();
                 return;
             }
-            // 检查当前目标是否仍可破坏（如冰挖掘后生成水/流体，流体不可破坏）
-            if (!canBreakBlock(activePos)) {
+            // 检查当前目标是否仍可破坏（如冰挖掘后生成水/流体，流体不可破坏），以及是否仍在交互范围与限制内
+            if (!canBreakBlock(activePos) || !ConfigUtils.canInteracted(activePos)
+                    || !breakRestriction(level.getBlockState(activePos))) {
                 this.guardedBreaks.remove(activePos);
+                if (client.gameMode instanceof MiningInteractionPort port
+                        && port.isDestroying() && activePos.equals(port.destroyPos())) {
+                    client.gameMode.stopDestroyBlock();
+                }
                 this.breakState.clearActive();
                 onTick();
                 return;
@@ -244,6 +284,7 @@ public final class InteractionUtils implements RuntimeComponent {
 
     public void markRecentlyBroken(BlockPos pos) {
         this.breakState.markRecentlyBroken(pos);
+        if (pos != null) this.onBreakQueued.accept(pos);
     }
 
     public void markPendingBroken(BlockPos pos, int timeoutTicks) {
@@ -251,10 +292,14 @@ public final class InteractionUtils implements RuntimeComponent {
     }
 
     public void confirmServerBlockUpdate(BlockPos pos) {
+        this.confirmServerBlockUpdate(pos, false);
+    }
+
+    public void confirmServerBlockUpdate(BlockPos pos, boolean confirmedAir) {
         this.breakState.confirmServerBlockUpdate(pos);
         MultiPlayerGameModeExtension gameMode = (@Nullable MultiPlayerGameModeExtension) client.gameMode;
         if (gameMode != null) {
-            gameMode.litematica_printer$confirmServerBlockUpdate(pos);
+            gameMode.litematica_printer$confirmServerBlockUpdate(pos, confirmedAir);
         }
     }
 

@@ -13,8 +13,7 @@ import net.minecraft.world.level.block.state.BlockState;
 import java.awt.*;
 
 /**
- * 封装了原版 GUI 渲染的底层工具类，兼容多版本：
- * 1.18.x / 1.19.x / 1.20.x / 1.21.1 / 1.21.3+
+ * 封装原版 GUI 渲染的底层工具类。
  */
 public class Render2DUtils {
     public static final Minecraft client = Minecraft.getInstance();

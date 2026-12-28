@@ -10,12 +10,11 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
-import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.List;
 
-/** Owns authoritative inventory preparation separately from piston exploit timing. */
+/** Owns confirmed inventory budgets and synchronization. */
 final class BedrockInventorySession {
     interface InventoryAccess {
         boolean selectOffhand(Item item);
@@ -34,7 +33,7 @@ final class BedrockInventorySession {
     private InventorySyncPackets.SyncFence pending;
     private InventorySwitchGuard pendingGuard;
     private long pendingGuardReceipt = -1L;
-    private BudgetRefresh refresh;
+    private BedrockBudgetRefresh refresh;
     private boolean initialValidated;
     private boolean needsToolPrewarm;
     private boolean rawDirty;
@@ -44,25 +43,7 @@ final class BedrockInventorySession {
     private final int[] toolUses = new int[9];
 
     BedrockInventorySession(Minecraft client) {
-        this(client, new InventoryAccess() {
-            public boolean selectOffhand(Item item) { return BedrockInventory.switchToOffhand(item); }
-            public boolean selectOffhandSlot(int inventorySlot) {
-                var player = client.player;
-                if (player == null || client.gameMode == null || inventorySlot < 0 || inventorySlot >= 36
-                        || player.containerMenu != player.inventoryMenu || !player.inventoryMenu.getCarried().isEmpty()) return false;
-                int menuSlot = inventorySlot < 9 ? inventorySlot + 36 : inventorySlot;
-                client.gameMode.handleInventoryMouseClick(player.inventoryMenu.containerId, menuSlot, 40, ClickType.SWAP, player);
-                return true;
-            }
-            public boolean materialRequiresInventorySwap(Item item) { return BedrockInventory.materialRequiresInventorySwap(item); }
-            public boolean selectMaterial(Item item) { return BedrockInventory.switchToItem(item); }
-            public boolean toolRequiresInventorySwap(BlockState state, boolean cleanup) {
-                return BedrockInventory.toolRequiresInventorySwap(state, cleanup);
-            }
-            public boolean selectTool(BlockState state, boolean cleanup) {
-                return cleanup ? BedrockInventory.switchToCleanupTool(state) : BedrockInventory.switchToBestTool(state);
-            }
-        });
+        this(client, new LiveBedrockInventory(client));
     }
 
     BedrockInventorySession(Minecraft client, InventoryAccess access) {
@@ -100,6 +81,10 @@ final class BedrockInventorySession {
             this.pendingGuardReceipt = -1L;
         }
         return false;
+    }
+
+    BedrockPipelineMetrics.Hands profileHands() {
+        return new BedrockPipelineMetrics.Hands(this.pending != null, this.refresh != null, this.toolSync.pendingMarker());
     }
 
     boolean isToolSettling() {
@@ -156,7 +141,7 @@ final class BedrockInventorySession {
         var snapshot = InventorySyncPackets.createPlayerInventoryFullSync(this.client.player);
         var fence = InventorySyncPackets.prepareFence(this.connection);
         if (snapshot != null && fence != null && NetworkUtils.sendPacketBatch(List.of(snapshot, fence.packet()))) {
-            this.refresh = new BudgetRefresh(fence);
+            this.refresh = new BedrockBudgetRefresh(fence);
         }
     }
 
@@ -355,7 +340,7 @@ final class BedrockInventorySession {
             this.reconcileInventoryIfDirty();
             return false;
         }
-        // A real hotbar change has sent SetCarried; the already-held early return has not.
+        // Only an actual slot change sends SetCarried.
         if (previousSlot == InventoryUtils.getSelectedSlot(this.client.player.getInventory())) InventoryUtils.syncSelectedHotbarSlot();
         return ready && (this.availableCount(InventoryUtils.getSelectedSlot(this.client.player.getInventory())) > 0
                 || this.synchronize(null));
@@ -420,7 +405,7 @@ final class BedrockInventorySession {
         }
     }
 
-    /** The dispatcher chooses when material preparation is complete and the tool can be warmed. */
+    /** The dispatcher owns tool prewarming. */
     void onInitialPreparationSent(boolean changedMainHand) {
         this.observeConnection();
         if (changedMainHand) this.toolSync.invalidateTool();
@@ -449,13 +434,5 @@ final class BedrockInventorySession {
             }
         }
         return false;
-    }
-
-    private static final class BudgetRefresh {
-        final InventorySyncPackets.SyncFence fence;
-        final int[] countCosts = new int[41];
-        final int[] toolCosts = new int[9];
-
-        BudgetRefresh(InventorySyncPackets.SyncFence fence) { this.fence = fence; }
     }
 }

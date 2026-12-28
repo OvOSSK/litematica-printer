@@ -41,6 +41,8 @@ public final class BedrockController {
         return engine().prepareMaterials(RuntimeAccess.get().materialRequests());
     }
 
+    public static boolean awaitingSupplies() { return engine().awaitingSupplies(); }
+
     public static boolean hasActiveWork() {
         return engine().hasActiveWork();
     }
@@ -63,6 +65,14 @@ public final class BedrockController {
 
     public static boolean canAccept(BlockPos pos) {
         return engine().canAccept(pos);
+    }
+
+    static BedrockAdmissionController.PowerCheck checkPrimaryPower(BedrockCandidatePlan plan) {
+        return engine().checkPower(plan, plan.placement(), true);
+    }
+
+    static boolean canUseAlternatePower(BedrockCandidatePlan plan, BedrockTorchPlacement placement) {
+        return engine().checkPower(plan, placement, false) == BedrockAdmissionController.PowerCheck.CLEAR;
     }
 
     public static boolean isPositionOnRetryCooldown(BlockPos pos) {
@@ -91,6 +101,10 @@ public final class BedrockController {
 
     static boolean isPositionReservedByOtherTarget(BlockPos pos, BedrockTarget self) {
         return engine().isPositionReservedByOtherTarget(pos, self);
+    }
+
+    static java.util.Set<BlockPos> reservedPositions() {
+        return engine().reservedPositions();
     }
 
     static boolean isTorchPlacementReservedByOtherTarget(

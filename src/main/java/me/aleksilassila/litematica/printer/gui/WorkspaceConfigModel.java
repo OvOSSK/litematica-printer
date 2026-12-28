@@ -1,10 +1,9 @@
 package me.aleksilassila.litematica.printer.gui;
 
 import fi.dy.masa.malilib.config.IConfigBase;
+import me.aleksilassila.litematica.printer.config.BucketPrintOptions;
 import me.aleksilassila.litematica.printer.config.ConfigMetadata;
 import me.aleksilassila.litematica.printer.config.Configs;
-import me.aleksilassila.litematica.printer.enums.PrintModeType;
-import me.aleksilassila.litematica.printer.enums.WorkingModeType;
 
 import java.util.ArrayList;
 import java.util.Collection;
@@ -14,6 +13,13 @@ import java.util.Set;
 
 /** Presentation only: every entry is the original, live configuration object. */
 public final class WorkspaceConfigModel {
+    // The legacy Break tab also contains filters used only by print auto-breaking.
+    private static final List<IConfigBase> PRINT_BREAK_RULES = List.of(
+            Configs.Break.BREAK_LIMITER, Configs.Break.BREAK_LIMIT,
+            Configs.Break.BREAK_WHITELIST, Configs.Break.BREAK_BLACKLIST);
+    private static final List<IConfigBase> SHARED_BREAK_OPTIONS = Configs.Break.OPTIONS.stream()
+            .filter(config -> !PRINT_BREAK_RULES.contains(config)).toList();
+
     private WorkspaceConfigModel() {
     }
 
@@ -29,14 +35,17 @@ public final class WorkspaceConfigModel {
         switch (page) {
             case WORKBENCH -> workbench(groups, printingDetails);
             case PRINT -> {
-                printingCommon(groups);
-                groups.add("printing_details", Configs.Print.OPTIONS);
+                groups.add("print_range", Configs.Print.PRINT_SELECTION_TYPE, Configs.Print.EASY_PLACE_PROTOCOL,
+                        Configs.Print.PLACE_IN_AIR, Configs.Print.SAFELY_OBSERVER, Configs.Placement.FALLING_CHECK);
+                groups.add("printing", Configs.Print.PRINT_ICE_FOR_WATER, BucketPrintOptions.WATER,
+                        BucketPrintOptions.LAVA, Configs.Print.SKIP_WATERLOGGED_BLOCK);
+                printingOptions(groups, true);
             }
             case MINE, FILL, COVER, FLUID, BEDROCK -> function(groups, page);
             case COMMON -> {
                 groups.add("core", Configs.Core.OPTIONS);
                 groups.add("placement", Configs.Placement.OPTIONS);
-                groups.add("breaking", Configs.Break.OPTIONS);
+                groups.add("breaking", SHARED_BREAK_OPTIONS);
             }
             case MATERIALS -> groups.add("materials", Configs.Special.OPTIONS);
             case HIGHLIGHT -> groups.add("highlight", Configs.Highlight.OPTIONS);
@@ -49,46 +58,43 @@ public final class WorkspaceConfigModel {
         return Configs.OPTIONS.stream().filter(ConfigMetadata::isVisible).distinct().toList();
     }
 
-    static boolean isPrintingActive() {
-        return Configs.Core.WORK_MODE.getOptionListValue() == WorkingModeType.MULTI
-                ? Configs.Core.PRINT.getBooleanValue()
-                : Configs.Core.WORK_MODE_TYPE.getOptionListValue() == PrintModeType.PRINTER;
-    }
-
     private static void workbench(Sections groups, boolean printingDetails) {
         groups.add("state", Configs.Core.WORK_MODE, Configs.Core.WORK_MODE_TYPE,
                 Configs.Core.PRINT, Configs.Core.MINE, Configs.Core.FILL, Configs.Core.COVER,
                 Configs.Core.FLUID, Configs.Hotkeys.BEDROCK);
+        // Put the selected function's everyday controls first. Sections.add keeps the rest accessible once.
+        for (WorkspaceMode mode : WorkspaceMode.values()) {
+            if (!mode.active()) continue;
+            switch (mode) {
+                case PRINT -> groups.add("printing", Configs.Print.PRINT_SELECTION_TYPE, Configs.Print.SAFELY_OBSERVER,
+                        Configs.Print.PRINT_ICE_FOR_WATER, BucketPrintOptions.WATER, BucketPrintOptions.LAVA);
+                case MINE -> groups.add("mine_common", Configs.Mine.MINE_SELECTION_TYPE, Configs.Mine.MINE_TRENCH_MODE,
+                        Configs.Mine.MINE_TRENCH_FILL_BLOCK_LIST);
+                case FILL -> groups.add("filling", Configs.Fill.OPTIONS);
+                case COVER -> groups.add("covering", Configs.Cover.OPTIONS);
+                case FLUID -> groups.add("fluids", Configs.Fluid.OPTIONS);
+                case BEDROCK -> groups.add("bedrock", Configs.Bedrock.OPTIONS);
+            }
+        }
         groups.add("range", Configs.Core.WORK_RANGE, Configs.Core.ITERATOR_SHAPE,
                 Configs.Core.CHECK_PLAYER_INTERACTION_RANGE);
         groups.add("performance", Configs.Core.WORK_PER_TICK, Configs.Core.LAG_CHECK, Configs.Core.LAG_CHECK_MAX);
-        boolean multi = Configs.Core.WORK_MODE.getOptionListValue() == WorkingModeType.MULTI;
-        Object mode = Configs.Core.WORK_MODE_TYPE.getOptionListValue();
-        boolean print = isPrintingActive();
-        boolean mine = multi ? Configs.Core.MINE.getBooleanValue() : mode == PrintModeType.MINE;
-        boolean fill = multi ? Configs.Core.FILL.getBooleanValue() : mode == PrintModeType.FILL;
-        boolean cover = multi ? Configs.Core.COVER.getBooleanValue() : mode == PrintModeType.COVER;
-        boolean fluid = multi ? Configs.Core.FLUID.getBooleanValue() : mode == PrintModeType.FLUID;
-        boolean bedrock = multi ? Configs.Hotkeys.BEDROCK.getBooleanValue() : mode == PrintModeType.BEDROCK;
-        if (print) {
-            printingCommon(groups);
-            if (printingDetails) groups.add("printing_details", Configs.Print.OPTIONS);
+        if (WorkspaceMode.PRINT.active()) printingOptions(groups, printingDetails);
+        if (WorkspaceMode.MINE.active()) function(groups, WorkspacePage.MINE);
+        if (WorkspaceMode.FILL.active() || WorkspaceMode.COVER.active() || WorkspaceMode.FLUID.active()) {
+            groups.add("placement", Configs.Placement.OPTIONS);
         }
-        if (mine) function(groups, WorkspacePage.MINE);
-        if (fill) function(groups, WorkspacePage.FILL);
-        if (cover) function(groups, WorkspacePage.COVER);
-        if (fluid) function(groups, WorkspacePage.FLUID);
-        if (bedrock) function(groups, WorkspacePage.BEDROCK);
     }
 
-    private static void printingCommon(Sections groups) {
-        groups.add("print_range", Configs.Print.PRINT_SELECTION_TYPE);
-        groups.add("printing", Configs.Print.PRINT_SKIP, Configs.Print.PRINT_SKIP_LIST,
-                Configs.Print.SAFELY_OBSERVER, Configs.Print.PRINT_ICE_FOR_WATER,
-                Configs.Print.BREAK_WRONG_BLOCK, Configs.Print.BREAK_EXTRA_BLOCK,
-                Configs.Print.REPAIR_RAIL_SHAPE, Configs.Print.PRINT_RESERVE_ITEMS,
-                Configs.Print.PRINT_RESERVE_ITEM_COUNT);
+    private static void printingOptions(Sections groups, boolean details) {
+        groups.add("repair", Configs.Print.PRINT_SKIP, Configs.Print.PRINT_SKIP_LIST,
+                Configs.Print.BREAK_WRONG_BLOCK, Configs.Print.BREAK_EXTRA_BLOCK, Configs.Print.REPAIR_RAIL_SHAPE,
+                Configs.Print.PRINT_IRON_TRAPDOOR_DEBUG_STICK);
+        groups.add("print_breaking", PRINT_BREAK_RULES);
+        groups.add("reserve", Configs.Print.PRINT_RESERVE_ITEMS,
+                Configs.Print.PRINT_RESERVE_PER_STACK, Configs.Print.PRINT_RESERVE_ITEM_COUNT);
         groups.add("placement", Configs.Placement.OPTIONS);
+        if (details) groups.add("printing_details", Configs.Print.OPTIONS);
     }
 
     private static void function(Sections groups, WorkspacePage page) {
@@ -96,7 +102,7 @@ public final class WorkspaceConfigModel {
             case MINE -> {
                 groups.add("mine_range", Configs.Mine.MINE_SELECTION_TYPE);
                 groups.add("mining", Configs.Mine.OPTIONS);
-                groups.add("breaking", Configs.Break.OPTIONS);
+                groups.add("breaking", SHARED_BREAK_OPTIONS);
             }
             case FILL -> {
                 groups.add("filling", Configs.Fill.OPTIONS);

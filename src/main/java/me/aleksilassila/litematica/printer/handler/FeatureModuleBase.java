@@ -1,6 +1,6 @@
 package me.aleksilassila.litematica.printer.handler;
 
-import fi.dy.masa.litematica.world.WorldSchematic;
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import fi.dy.masa.malilib.config.options.ConfigBoolean;
 import fi.dy.masa.malilib.config.options.ConfigOptionList;
 import me.aleksilassila.litematica.printer.config.Configs;
@@ -11,6 +11,7 @@ import me.aleksilassila.litematica.printer.core.diagnostics.RuntimeTiming.Stage;
 import me.aleksilassila.litematica.printer.enums.*;
 import me.aleksilassila.litematica.printer.handler.scan.ScanIntent;
 import me.aleksilassila.litematica.printer.handler.scan.ScanEngine;
+import me.aleksilassila.litematica.printer.handler.scan.ScanWorkSlice;
 import me.aleksilassila.litematica.printer.printer.action.ActionPort;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import me.aleksilassila.litematica.printer.printer.*;
@@ -24,6 +25,7 @@ import net.minecraft.client.multiplayer.MultiPlayerGameMode;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.item.Item;
 import net.minecraft.world.level.GameType;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.HitResult;
@@ -36,11 +38,11 @@ import java.util.function.Predicate;
 public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeComponent {
     @Nullable
     public final AtomicReference<PrinterBox> playerInteractionBox;
-    @Nullable
-    private final AtomicReference<PrinterBox> externalScanBoxRef;
     private final InteractionBoxTracker interactionBoxTracker;
     private final GuiBlockInfoBuffer guiBlockInfoBuffer = new GuiBlockInfoBuffer();
     private final ModuleScanCoordinator scanCoordinator;
+    private IterationOutcome lastLoggedScan;
+    private PrinterDebug.Window scanLog;
     private final ModuleSelectionScope selectionScope;
     private final ModuleRuntimeLoop runtimeLoop;
     private final String id;
@@ -51,7 +53,7 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
     protected final HudStatsManager hudStats;
     protected final MissingMaterialTracker missingMaterials;
     protected final LitematicaAdapter litematica;
-    final InventoryAvailabilityTracker inventoryAvailability;
+    protected final InventoryAvailabilityTracker inventoryAvailability;
     @Nullable
     final PrintModeType printMode;
     @Nullable
@@ -80,10 +82,6 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
 
     public final String getId() { return this.id; }
 
-    public int getPendingDirtyRegionCount() {
-        return this.scanCoordinator.pendingDirtyRegionCount();
-    }
-
     protected FeatureModuleBase(
             PrinterRuntime runtime,
             String id,
@@ -106,9 +104,8 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
         this.selectionType = selectionType;
         this.interactionBoxTracker = new InteractionBoxTracker(useBox);
         this.playerInteractionBox = this.interactionBoxTracker.getBoxReference();
-        this.externalScanBoxRef = this.playerInteractionBox == null ? null : new AtomicReference<>();
         this.scanCoordinator = new ModuleScanCoordinator(
-                new ModuleScanHost(this), this.externalScanBoxRef);
+                new ModuleScanHost(this), this.playerInteractionBox == null ? null : new AtomicReference<>());
         this.selectionScope = new ModuleSelectionScope(this, selectionType);
         this.runtimeLoop = new ModuleRuntimeLoop(this);
         this.updateVariables(TickContext.capture());
@@ -116,7 +113,7 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
 
     @Nullable
     public AtomicReference<PrinterBox> getBoxRef() {
-        return this.externalScanBoxRef;
+        return this.scanCoordinator.scanBoxReference();
     }
 
     public final void resetRuntimeState() {
@@ -168,11 +165,19 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
         if (!this.canIterate()) {
             return false;
         }
-        return this.scanCoordinator.run(playerInteractionBox);
+        if (!this.isSchematicBlockHandler()) return this.scanCoordinator.run(playerInteractionBox);
+        this.selectionScope.beginScan();
+        try {
+            return this.scanCoordinator.run(playerInteractionBox);
+        } finally {
+            this.selectionScope.endScan();
+        }
     }
 
     @Override
     public final void onEpochChanged(RuntimeEvent.EpochChanged event) {
+        this.lastLoggedScan = null;
+        this.scanLog = null;
         this.resetRuntimeState();
     }
 
@@ -192,7 +197,7 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
     }
 
     void rememberIterationPreviewScope(PrinterBox box) {
-        if (!Configs.Highlight.ENABLED.getBooleanValue()) {
+        if (!Configs.Highlight.NEXT_ENABLED.getBooleanValue()) {
             this.previewPlayerPosition = null;
             this.previewSources = List.of();
             return;
@@ -202,7 +207,8 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
     }
 
     public final me.aleksilassila.litematica.printer.render.OperationHighlights.Preview nextIterationPreview() {
-        if (this.player == null || this.level == null || this.mc == null || this.mc.level != this.level
+        if (!Configs.Highlight.NEXT_ENABLED.getBooleanValue()
+                || this.player == null || this.level == null || this.mc == null || this.mc.level != this.level
                 || this.previewPlayerPosition == null || !this.previewPlayerPosition.equals(this.player.position())
                 || !this.isConfigAllowExecute() || this.playerInteractionBox == null
                 || this.playerInteractionBox.get() == null
@@ -233,8 +239,20 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
 
     public final IterationOutcome runIteration(PrinterBox playerInteractionBox) {
         long start = this.timing.start();
-        try { return ModuleIterationRunner.run(this, playerInteractionBox); }
-        finally { this.timing.finish(this.id, Stage.MODULE_ITERATION, start); }
+        try {
+            IterationOutcome result = ModuleIterationRunner.run(this, playerInteractionBox);
+            if (PrinterDebug.ENABLED) logScanChange(result);
+            return result;
+        } finally { this.timing.finish(this.id, Stage.MODULE_ITERATION, start); }
+    }
+
+    private void logScanChange(IterationOutcome result) {
+        if (result.equals(this.lastLoggedScan)) return;
+        if (this.scanLog == null) this.scanLog = new PrinterDebug.Window();
+        if (!this.scanLog.sample()) return;
+        this.lastLoggedScan = result;
+        PrinterDebug.log("scan feature={} candidate={} worked={} complete={} paused={} interrupted={}",
+                this.id, result.foundCandidate(), result.didWork(), result.completedPass(), result.scanPaused(), result.interrupt());
     }
 
     public record IterationOutcome(
@@ -249,8 +267,15 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
     protected void stopIteration(boolean interrupt) {
     }
 
+    protected void stopIteration(boolean interrupt, ScanWorkSlice work, long actionNanos) {
+        this.stopIteration(interrupt);
+    }
+
     /** Retains a consumed candidate whose timer or input owner has not become ready yet. */
     protected void onIterationDeferred(BlockPos pos) {
+    }
+
+    protected void onIterationOutsideReach(BlockPos pos) {
     }
 
     protected void onRuntimeReset() {
@@ -278,7 +303,7 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
             return null;
         }
         if (isSchematicBlockHandler()) {
-            WorldSchematic schematic = this.litematica.schematicWorld();
+            var schematic = this.litematica.schematicWorld();
             return new GuiBlockInfo(level, schematic, pos);
         }
         return new GuiBlockInfo(level, null, pos);
@@ -385,6 +410,10 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
     }
 
     /** Inventory gains wake only the feature that explicitly owns a waiting target. */
+    protected void onInventoryAvailabilityChanged(Predicate<Item[]> gained) {
+        this.onInventoryAvailabilityChanged();
+    }
+
     protected void onInventoryAvailabilityChanged() {
         this.scanEngine.resetOwner(this.id);
         this.requestFullScan();
@@ -392,10 +421,6 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
 
     public int getPendingIterationWorkCount() {
         return 0;
-    }
-
-    public boolean usesDirtyRegionWakeup() {
-        return true;
     }
 
     protected boolean canReachIterationPosition(BlockPos pos) {
@@ -438,7 +463,7 @@ public abstract class FeatureModuleBase extends ConfigUtils implements RuntimeCo
         this.additionalIterationActionNanos += Math.max(0L, nanos);
     }
 
-    final long additionalIterationActionNanos() {
+    protected final long additionalIterationActionNanos() {
         return this.additionalIterationActionNanos;
     }
 

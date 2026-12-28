@@ -1,6 +1,6 @@
 # Litematica Printer — Hana
 
-> **Minecraft 1.20.1 Fabric port by OvOSSK.** Updated to [Hana master ec205cd](https://github.com/Yur1Ca/litematica-printer/commit/ec205cdd9a9dd3da20b706c0f08b8d93aa451af7), including the settings workspace, operation highlights, scan cache and mining tool switching, with Void Warehouse support.
+> **Minecraft 1.20.1 Fabric port by OvOSSK.** Updated to [Hana master 585f10a](https://github.com/Yur1Ca/litematica-printer/commit/585f10ad0055490239be60a2e7375285d4606bcf), with bucket placement, sea pickle corrections, mining safeguards and workbench changes.
 > See [PORT-NOTICE.txt](PORT-NOTICE.txt) for changes. Original credits and license are below.
 
 **English** | [简体中文](README.zh-CN.md)
@@ -15,7 +15,7 @@ This repository is an independently maintained continuation of earlier Litematic
 ## Download and release channels
 
 - [GitHub Releases](https://github.com/OvOSSK/litematica-printer/releases) provides this port's standalone JAR, sources JAR, complete source/build ZIP and checksums.
-- Install the JAR without `sources`; this fork does not provide a multi-version Wrapper.
+- Replace the previous printer with the JAR without `sources` in its name.
 - Upstream Modrinth releases belong to the original project, not this port.
 
 ## Supported Minecraft versions
@@ -35,13 +35,20 @@ Optional integrations:
 
 - [Tweakeroo](https://modrinth.com/mod/tweakeroo) 0.17.1 (tested)
 - [Quick Shulker](https://github.com/MoRanpcy/quickshulker)
-- [Take It Out](https://modrinth.com/mod/takeitout), on supported 1.21.x and 26.x versions
-- [Chest Tracker](https://github.com/ponuing/ChestTracker), on versions with a matching upstream build
 - [Neko-Carpet-Addition](https://github.com/OvOSSK/Neko-Carpet-Addition), a server-side Void Warehouse integration backported to 1.20.1 in this fork
 
-Dependency versions must match the Minecraft version being launched.
+This port targets 1.20.1. Later blocks such as crafters and leaf litter are unavailable. Leftover returns protect the selected stack. Switch slots after stopping to return it.
 
-This build excludes crafters, newer plants and later-version Take It Out / Chest Tracker integrations unavailable in 1.20.1. Version-qualified upstream descriptions below retain those restrictions. Servux precise-state integration and complex blocks have not been exhaustively tested. Leftover returns protect the selected main-hand stack; switch slots after stopping to return it.
+## Quick start
+
+1. Load a schematic in Litematica and gather the materials you need.
+2. Press the default shortcut `Z + Y` to open settings. On the **Workbench**, select **Single Mode** and **Printing**.
+3. Move close to the schematic and press `Caps Lock` to start. Walk through the build to bring more blocks within reach.
+4. Press `Caps Lock` again to stop.
+
+Use the **Workbench** to choose what runs. In **Single Mode**, click a task to switch to it. In **Multi Mode**, toggle each task independently. Use the sidebar to adjust settings for each task. On narrow screens, a drop-down menu replaces the sidebar.
+
+Search by name or pinyin at the top of the screen, or select **All settings** in the lower left. Hover over an option to read its description.
 
 ## Features
 
@@ -53,12 +60,14 @@ This build excludes crafters, newer plants and later-version Take It Out / Chest
 - Placement progress and missing-material HUDs.
 - Server-lag and round-trip-time safeguards for mixed-material printing.
 - Safer handling for directional and state-sensitive blocks.
+- Before starting or resuming a queued block removal, the printer checks the schematic and the world again. If another player has already fixed the block, the printer cancels that removal.
 
 ### Building tools
 
 - Fill within the active schematic or selection area.
 - Drain water and lava source blocks.
 - Mine blocks within the selected area.
+- Use Covering mode to spawn-proof surfaces in the selected area.
 - Independent handling of extra blocks and wrong-state blocks.
 - Bedrock-breaking mode with an allowlist.
 - Waterlogged block placement and ice-breaking water placement.
@@ -66,32 +75,20 @@ This build excludes crafters, newer plants and later-version Take It Out / Chest
 
 ### Inventory integrations
 
-- Container sync: bind **Sync Containers**, enable the master work switch, select an empty main-hand slot and point at a template chest, barrel, shulker box, hopper, dispenser, dropper or crafter. Containers of the same type and capacity in the Litematica area selection are filled slot by slot; double chests count as one container. Move within normal interaction range of each target.
-- Crafters synchronize items only, preserving each target's disabled slots. A template item that conflicts with a disabled target slot pauses the task. The recipe result preview is excluded. Available from 1.20.4 when crafters are enabled in the world.
-- Materials come from your inventory; surplus returns there. Missing items or storage space pauses the task; press the hotkey to retry after resolving it. Pressing the hotkey while running or disabling the master switch cancels after the current transfer settles. Main hand, armor, offhand and protected hotbar slots are excluded. Remote retrieval integrations are not required.
+- Bind **Sync Containers**, select an empty main-hand slot, point at a template chest, barrel, shulker box, hopper, dispenser or dropper, then press the hotkey. Container sync runs independently of the master work switch. It fills the template slots in batches in the background, keeping the world view open. It processes containers of the same type and capacity within the Litematica area selection. Double chests count as one container. Move within normal interaction range of each target.
+- Materials come from your inventory and surplus returns there. Missing items or storage space pauses the task. Press the hotkey to retry after resolving it. Press it while running to cancel once the current transfer settles. Main hand, armor, offhand and protected hotbar slots are excluded. Remote retrieval integrations are not required.
 - If the server forcibly closes a container during transfer, synchronization waits for a full inventory confirmation before pausing. The server handles the carried stack; vanilla may drop items that cannot fit in your inventory.
 
 - Quick Shulker material retrieval and ordered return.
-- Take It Out remote material retrieval on supported versions.
-- Chest Tracker retrieval from containers explicitly cached inside the active Litematica selection on supported versions.
 - Void Warehouse: retrieve missing materials from the server warehouse and optionally include its stock in the material list's available counts. The server needs a matching version of [Neko-Carpet-Addition](https://github.com/OvOSSK/Neko-Carpet-Addition), with both the `voidWarehouse` and `voidWarehouseRestock` Carpet rules enabled.
 - Void Warehouse leftovers: restocking hands out whole stacks, so unused remainders are returned to the warehouse in bulk - once printing stops, and while printing whenever 3 or fewer inventory slots are free. Only items the warehouse actually supplied are returned; your own stacks are never touched.
-- Void Warehouse direct placement: in survival mode, ordinary block placements prefer stock held by the server warehouse. The server reserves one item for vanilla placement, without sending a stack through your inventory; carried materials remain available. Cancelled or failed attempts normally refund it. If a third-party hook throws after placement starts and the outcome is uncertain, that one item is charged conservatively. This port requires Minecraft 1.20.1 and a matching Neko-Carpet-Addition server with `voidWarehouse`, `voidWarehouseRestock` and the new `voidWarehouseDirectPlace` rule enabled. The new server rule defaults to `false`.
+- Void Warehouse direct placement: in survival mode, ordinary block placements prefer stock held by the server warehouse. The server reserves one item for vanilla placement, without sending a stack through your inventory; carried materials remain available. Cancelled or failed attempts normally refund it. If a third-party hook throws after placement starts and the outcome is uncertain, that one item is charged conservatively. Requires a matching Neko-Carpet-Addition server with `voidWarehouse`, `voidWarehouseRestock` and the new `voidWarehouseDirectPlace` rule enabled. The new server rule defaults to `false`.
 - With Easy Place enabled, precise warehouse placement uses server-side Servux to preserve supported facing and block-state properties, respecting its Easy Place settings and permissions. Update both the printer and Neko-Carpet-Addition to matching versions with this support (R2), and install Servux on the server; no additional client dependency is needed. Older servers or servers without Servux keep the usual precise placement and restock path. Easy Place can stay enabled throughout.
 - Buckets, tools, repeated clicks and specialized block items such as doors, beds and signs keep the usual placement and restock path. Unsupported servers, empty warehouse candidates and rejected direct clicks also fall back to that path. Direct placement uses server-confirmed block updates; material list stock snapshots are never used to authorize consumption. Server rules are renegotiated every 5 seconds.
 - Enable `voidWarehouseRestock`, `voidWarehouseDirectPlace`, `voidWarehouseMaterialList` and `voidWarehouseReturn` in the printer settings as needed. All four client options are disabled by default. Direct placement has its own client switch; the separate restock switch controls inventory restocking during fallback.
 - Material switching safeguards intended to prevent placement with the previous hotbar item.
 
-The printer also contains special placement logic for many vanilla blocks, including stairs, doors, trapdoors, hoppers, chests, levers, redstone wire, vines, hanging plants, grindstones, crafters, flower clusters, and other directional blocks.
-
-## Basic usage
-
-1. Load a schematic in the world with Litematica.
-2. Move within interaction range of the schematic blocks.
-3. Press `Caps Lock` to enable the printer.
-4. Adjust printer settings in the configuration screen when required by the server.
-
-Most options include tooltips in the configuration interface. There is not yet an official full tutorial.
+The printer also contains special placement logic for many vanilla blocks, including stairs, doors, trapdoors, hoppers, chests, levers, redstone wire, vines, hanging plants, grindstones, and other directional blocks.
 
 ## Known unsupported content
 
@@ -126,6 +123,14 @@ If a vanilla block is placed incorrectly even at a conservative work interval, s
 
 ![Recommended pick-block slots](预设位置.png)
 
+### Client debug logging
+
+1. In your launcher's **JVM arguments** for this Minecraft instance, add `-Dprint.debug=true` and restart the game.
+2. Reproduce the issue and note what you were doing and the approximate time.
+3. Before starting the game again, attach the instance's `logs/latest.log` to your report. Search for `[PrinterDebug] client started` to check that logging was enabled. Other `[PrinterDebug]` entries show why work paused, which source supplied materials, and what happened during placement, mining or container transfers.
+
+Logging is off by default. Repeated events of the same kind are sampled, so a log line can represent one of many placements or tool changes. To turn logging off, remove the argument and restart. If you still use an older debug flag, set `-Dprint.debug=false` and restart to override it.
+
 ## Support and contributing
 
 Report port-specific problems to this fork's Issues; the Discussions link below is the upstream community.
@@ -145,16 +150,21 @@ Use **JDK 17 and Gradle 8.5** (included wrapper), targeting only 1.20.1:
 
 On Windows use `gradlew.bat build`. Outputs are in `build/libs/`. Full source, resources, tests and build scripts are included. The first build requires access to dependency Maven repositories.
 
-50 tests pass, with basic single-player warehouse integration verified. Complex blocks, large schematics and remote multiplayer have not been exhaustively verified.
+See [validation notes](VALIDATION-2026-12-29.txt) for test coverage. Large builds, remote servers and Servux placement still need broader testing.
 
-## Acknowledgements
+## Contributors and acknowledgements
 
-- [bunny_i](https://github.com/bunnyi116) for broad support and contributions to the project.
+- [@kripypastishka](https://github.com/kripypastishka) improved leaf placement, bucket use, and Nether portal ignition. They also added safeguards against breaking blocks that players have already fixed, optimized the scan retry queue, and completed the Russian translation.
+- [bunny_i](https://github.com/bunnyi116) provided extensive support and contributed to the project.
+
+Thanks to the following projects for the foundations and integrations used in this mod.
+
 - [aleksilassila/litematica-printer](https://github.com/aleksilassila/litematica-printer) for the original project.
 - [zhaixianyu/litematica-printer](https://github.com/zhaixianyu/litematica-printer) for earlier fixes and features.
 - [MoRanpcy/quickshulker](https://github.com/MoRanpcy/quickshulker) for Quick Shulker integration.
 - [bunnyi116/fabric-bedrock-miner](https://github.com/bunnyi116/fabric-bedrock-miner) for the bedrock-breaking foundation.
-- Everyone who tests, reports issues, contributes code, or supports the project.
+
+Thank you to everyone who tests the mod, reports issues, contributes code, or supports the project.
 
 ## License
 

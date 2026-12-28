@@ -20,7 +20,8 @@ public class LadderGuide extends Guide {
     protected Result onBuildActionMissingBlock(BlockMatchResult state) {
         var ladderFacing = getProperty(requiredState, LadderBlock.FACING).orElseThrow();
         return Result.success(new Action()
-                .setSides(ladderFacing)
+                .setSides(ladderFacing.getOpposite())
+                .setRequiresSupport()
                 .setLookDirection(ladderFacing.getOpposite()));
     }
 }

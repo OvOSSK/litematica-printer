@@ -2,7 +2,6 @@
   "required": true,
   "minVersion": "0.8",
   "package": "me.aleksilassila.litematica.printer.mixin",
-  "plugin": "me.aleksilassila.litematica.printer.mixin_plugin.ChestTrackerMixinConfigPlugin",
   "compatibilityLevel": "JAVA_17",
   "mixins": [
     "printer.mc.MixinBlockItem",
@@ -12,17 +11,18 @@
   "client": [
     "MixinClientPacketListener",
     "MixinContainerScreenGuard",
-    
     "MixinMinecraftManualUse",
     "MixinMinecraftMiningInput",
     "MixinMinecraftPickBlock",
-    "printer.mc.BeaconBlockEntityAccessor", "printer.mc.BeaconButtonAccessor", "printer.mc.BeaconScreenMixin",
+    "printer.mc.BeaconBlockEntityAccessor",
+    "printer.mc.BeaconButtonAccessor",
+    "printer.mc.BeaconScreenMixin",
     "printer.mc.MixinClientLevel",
     "printer.mc.MixinClientPacketListener",
     "printer.mc.MixinGui",
     "printer.mc.MixinLocalPlayer",
-    
-    "printer.mc.MixinMultiPlayerGameMode"
+    "printer.mc.MixinMultiPlayerGameMode",
+    "printer.mc.MixinBlockStatePredictionHandler"
   ],
   "injectors": {
     "defaultRequire": 1

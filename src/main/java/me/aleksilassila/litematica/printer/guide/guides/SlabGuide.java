@@ -7,16 +7,9 @@ import me.aleksilassila.litematica.printer.printer.PrinterUtils;
 import me.aleksilassila.litematica.printer.printer.SchematicBlockContext;
 import me.aleksilassila.litematica.printer.printer.action.Action;
 import me.aleksilassila.litematica.printer.printer.action.ClickAction;
-import me.aleksilassila.litematica.printer.utils.minecraft.DirectionUtils;
-import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.SlabBlock;
-import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.SlabType;
-import net.minecraft.world.phys.Vec3;
-
-import java.util.HashMap;
-import java.util.Map;
 
 /**
  * 台阶
@@ -33,47 +26,19 @@ public class SlabGuide extends Guide {
 
     @Override
     protected Result onBuildActionMissingBlock(BlockMatchResult state) {
-        // DOUBLE + WRONG_STATE：在已有单层台阶上点击另一面来合并
-        // 交给 onBuildActionWrongState 处理（使用 ClickAction 直接点击方块本身）
-        if (slabType == SlabType.DOUBLE && state == BlockMatchResult.WRONG_STATE) {
-            return Result.SKIP;
-        }
-
-        // DOUBLE：MISSING 时当前位置是空气，需要先放一个单层台阶（BOTTOM）
-        if (slabType == SlabType.DOUBLE && state == BlockMatchResult.MISSING) {
-            // 使用 PrinterUtils.getSlabSides 确保只在有支撑的面放置
-            Map<Direction, Vec3> slabSides = PrinterUtils.getSlabSides(level, blockPos, SlabType.BOTTOM);
-            return Result.success(new Action().setSides(slabSides));
-        }
-
-        Map<Direction, Vec3> sides = new HashMap<>();
-        Direction half;
-
-        if (slabType == SlabType.TOP) {
-            half = Direction.UP;
-        } else if (slabType == SlabType.BOTTOM) {
-            half = Direction.DOWN;
-        } else {
-            // DOUBLE + MISSING（上面已处理，这里不会到达）
-            half = Direction.DOWN;
-        }
-
-        sides.put(half, Vec3.ZERO);
-
-        // 检查水平相邻台阶
-        for (Direction side : Direction.Plane.HORIZONTAL) {
-            BlockPos neighborPos = blockPos.relative(side);
-            BlockState neighborState = level.getBlockState(neighborPos);
-            if (neighborState.hasProperty(SlabBlock.TYPE)) {
-                SlabType neighborType = getProperty(neighborState, SlabBlock.TYPE).orElse(SlabType.BOTTOM);
-                if (neighborType != SlabType.DOUBLE && neighborType != slabType) {
-                    continue;
-                }
+        // 双层缺失时先铺下半砖，已有半砖的合并由 onBuildActionWrongState 处理。
+        var sides = PrinterUtils.getSlabSides(level, blockPos, slabType, slabType == SlabType.DOUBLE);
+        Action action = new Action();
+        if (action.clicksSupportBlock()) {
+            // 点击同材半砖的缺口会合并支撑格，原版不会把物品放进目标格。
+            SlabType firstHalf = slabType == SlabType.TOP ? SlabType.TOP : SlabType.BOTTOM;
+            Direction side = firstHalf == SlabType.TOP ? Direction.UP : Direction.DOWN;
+            var support = level.getBlockState(blockPos.relative(side));
+            if (support.is(requiredBlock) && support.getValue(SlabBlock.TYPE) == firstHalf) {
+                sides.remove(side);
             }
-            sides.put(side, Vec3.atLowerCornerOf(DirectionUtils.getVector(half)).scale(0.25));
         }
-
-        return Result.success(new Action().setSides(sides));
+        return Result.success(action.setSides(sides));
     }
 
     @Override
@@ -85,6 +50,7 @@ public class SlabGuide extends Guide {
         if (slabType == SlabType.DOUBLE) {
             if (currentState.hasProperty(SlabBlock.TYPE)) {
                 SlabType current = getProperty(currentState, SlabBlock.TYPE).orElse(SlabType.BOTTOM);
+                if (current == SlabType.DOUBLE) return Result.SKIP;
                 // 点击面应该是当前台阶的「缺失面」：BOTTOM 台阶缺上方 → 点 UP，TOP 台阶缺下方 → 点 DOWN
                 Direction clickFace = current == SlabType.BOTTOM ? Direction.UP : Direction.DOWN;
                 return Result.success(new ClickAction()

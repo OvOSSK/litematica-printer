@@ -5,12 +5,16 @@ import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.enums.BlockMatchResult;
 import me.aleksilassila.litematica.printer.printer.SchematicBlockContext;
 import me.aleksilassila.litematica.printer.printer.action.Action;
+import me.aleksilassila.litematica.printer.utils.ConfigUtils;
 import me.aleksilassila.litematica.printer.utils.InteractionUtils;
 import net.minecraft.core.Direction;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.level.block.*;
 import net.minecraft.world.level.block.state.properties.AttachFace;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Half;
+import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.phys.Vec3;
 
 /**
  * 通用兜底指南。
@@ -27,6 +31,10 @@ public class DefaultGuide extends Guide {
     @Override
     protected Result onBuildActionMissingBlock(BlockMatchResult state) {
         Action action = new Action();
+        if (isBambooPlant(requiredState)) {
+            if (!currentState.getFluidState().isEmpty()) return Result.SKIP;
+            return Result.success(action.setItem(Items.BAMBOO).setSides(Direction.DOWN).setRequiresSupport());
+        }
         if (requiredBlock instanceof ShulkerBoxBlock) {
             action.setRequiredStackPredicate(stack -> stack.getItem() == requiredBlock.asItem()
                     && fi.dy.masa.malilib.util.InventoryUtils.getStoredItems(stack, -1).stream().allMatch(net.minecraft.world.item.ItemStack::isEmpty));
@@ -47,13 +55,14 @@ public class DefaultGuide extends Guide {
 
         // 1. 附着面方块（按钮、拉杆等 FaceAttachedHorizontalDirectionalBlock）
         if (requiredBlock instanceof FaceAttachedHorizontalDirectionalBlock && facing != null && attachFace != null) {
-            Direction sidePitch = attachFace == AttachFace.CEILING ? Direction.UP
+            Direction support = attachFace == AttachFace.CEILING ? Direction.UP
                     : attachFace == AttachFace.FLOOR ? Direction.DOWN
-                    : facing;
-            Direction clickSide = attachFace == AttachFace.WALL ? facing : facing.getOpposite();
+                    : facing.getOpposite();
+            Direction look = attachFace == AttachFace.WALL ? support : facing;
             return Result.success(action
-                    .setSides(clickSide)
-                    .setLookDirection(clickSide.getOpposite(), sidePitch)
+                    .setSides(support)
+                    .setLookDirection(look, support)
+                    .setRequiresSupport()
                     .setNeedWaitModifyLook());
         }
 
@@ -73,9 +82,11 @@ public class DefaultGuide extends Guide {
             }
             // BaseEntityBlock（篝火、装饰盆等）
             if (requiredBlock instanceof BaseEntityBlock) {
-                if (requiredState.hasProperty(BlockStateProperties.HORIZONTAL_FACING)) {
+                boolean horizontal = requiredState.hasProperty(BlockStateProperties.HORIZONTAL_FACING);
+                if (horizontal) {
                     Direction entityFacing = facing;
-                    if (requiredBlock instanceof DecoratedPotBlock || requiredBlock instanceof CampfireBlock) {
+                    if (requiredBlock instanceof DecoratedPotBlock || requiredBlock instanceof CampfireBlock
+                            || requiredBlock instanceof CalibratedSculkSensorBlock) {
                         entityFacing = entityFacing.getOpposite();
                     }
                     action.setSides(entityFacing).setLookDirection(entityFacing.getOpposite());
@@ -90,6 +101,11 @@ public class DefaultGuide extends Guide {
                         action.setNeedWaitModifyLook();
                     }
                     action.setSides(entityFacing).setLookDirection(entityFacing.getOpposite());
+                }
+                // 这些方块只按视角定向。保留原先的首选面，缺少支撑或超距时再借其他面。
+                if ((horizontal || requiredBlock instanceof BarrelBlock || requiredBlock instanceof DispenserBlock)
+                        && action.clicksSupportBlock()) {
+                    for (Direction side : Direction.values()) action.getSides().putIfAbsent(side, Vec3.ZERO);
                 }
             }
             // 普通观察器、楼梯、栅栏门：看正向
@@ -134,10 +150,21 @@ public class DefaultGuide extends Guide {
         if (!Configs.Print.BREAK_WRONG_STATE_BLOCK.getBooleanValue() || shouldIgnoreWrongStateBreak()) {
             return Result.PASS;
         }
+        var signal = deviceSignal(requiredBlock);
+        if (signal != null && statesEqualIgnoreProperties(requiredState, currentState, signal)) return Result.SKIP;
         if (InteractionUtils.canBreakBlock(blockPos) && InteractionUtils.breakRestriction(currentState)) {
-            InteractionUtils.getRuntime().add(context);
+            if (signal == null) InteractionUtils.getRuntime().add(context);
+            else InteractionUtils.getRuntime().add(blockPos, () -> stillNeedsDeviceRepair(signal), () -> { });
         }
         return Result.PASS;
+    }
+
+    private boolean stillNeedsDeviceRepair(Property<?> signal) {
+        if (!Configs.Print.BREAK_WRONG_STATE_BLOCK.getBooleanValue() || !ConfigUtils.isEnable() || !ConfigUtils.isPrintMode()
+                || client.level != level || !level.hasChunk(blockPos.getX() >> 4, blockPos.getZ() >> 4)
+                || !schematic.getBlockState(blockPos).equals(requiredState)) return false;
+        var actual = level.getBlockState(blockPos);
+        return actual.is(requiredBlock) && !statesEqualIgnoreProperties(requiredState, actual, signal);
     }
 
     private boolean shouldIgnoreWrongStateBreak() {

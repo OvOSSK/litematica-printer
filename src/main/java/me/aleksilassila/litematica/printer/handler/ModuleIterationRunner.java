@@ -40,6 +40,7 @@ final class ModuleIterationRunner {
             Iterable<BlockPos> positions = module.getIterationPositions(interactionBox);
             module.rememberIterationPreviewScope(interactionBox);
             Iterator<BlockPos> iterator = positions.iterator();
+            boolean emptyList = positions instanceof java.util.List<?> list && list.isEmpty();
             while (true) {
                 if (++budgetChecks % BUDGET_CHECK_INTERVAL == 0
                         && workSlice.isExceeded(actionExecutionNanos + module.additionalIterationActionNanos())) {
@@ -50,11 +51,13 @@ final class ModuleIterationRunner {
                     interrupt = true;
                     break;
                 }
-                if (skip.get() || module.actionBroker.isResourceHeldByOther(ResourceLease.LOOK, module.getId())) {
+                // A queued click owns the current hand even when its owner is this module.
+                if (skip.get() || module.actionBroker.isResourceHeld(ResourceLease.LOOK)) {
                     interrupt = true;
                     break;
                 }
                 // hasNext() may advance a live scan; check every iteration guard before probing it.
+                if (emptyList) break;
                 if (!workSlice.tryAdvance()) {
                     interrupt = true;
                     break;
@@ -63,6 +66,7 @@ final class ModuleIterationRunner {
                 BlockPos pos = iterator.next();
                 totalIterCount++;
                 if (!prefilteredReachAndSelection && !module.canReachIterationPosition(pos)) {
+                    module.onIterationOutsideReach(pos);
                     continue;
                 }
                 if (module.isSchematicBlockHandler() && !module.isSchematicBlock(pos)) {
@@ -112,7 +116,7 @@ final class ModuleIterationRunner {
             boolean completedPass = module.scanEngine.metricsFor(module.getId()).completedPasses() > completedPassesBefore
                     || positions instanceof ScanCandidateIterable source
                     && source.availability() == ScanAvailability.COMPLETE;
-            module.stopIteration(interrupt);
+            module.stopIteration(interrupt, workSlice, actionExecutionNanos);
             return new FeatureModuleBase.IterationOutcome(interrupt, didWork, foundCandidate, completedPass, scanPaused);
         } finally {
             workSlice.finish(actionExecutionNanos + module.additionalIterationActionNanos());

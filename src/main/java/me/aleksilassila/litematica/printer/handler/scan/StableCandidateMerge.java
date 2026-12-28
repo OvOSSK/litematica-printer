@@ -7,14 +7,30 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Iterator;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.NoSuchElementException;
+import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Predicate;
 
 /** Merges a finite retry snapshot with an already ordered, resumable candidate source. */
 public final class StableCandidateMerge {
     private StableCandidateMerge() { }
+
+    /** Recheck live state inside the current scope, where a retry can actually run. */
+    public static List<BlockPos> collectRetries(Set<BlockPos> retries, Predicate<BlockPos> inScope,
+                                                Predicate<BlockPos> stillTarget) {
+        if (retries.isEmpty()) return List.of();
+        var ready = new ArrayList<BlockPos>();
+        var iterator = retries.iterator();
+        while (iterator.hasNext()) {
+            BlockPos pos = iterator.next();
+            if (!inScope.test(pos)) continue;
+            if (stillTarget.test(pos)) ready.add(pos);
+            else iterator.remove();
+        }
+        return ready;
+    }
 
     public static ScanCandidateIterable merge(Collection<BlockPos> retries, Iterable<BlockPos> source,
                                                Comparator<BlockPos> order) {
@@ -23,10 +39,14 @@ public final class StableCandidateMerge {
 
     public static ScanCandidateIterable merge(Collection<BlockPos> retries, Iterable<BlockPos> source,
                                                Comparator<BlockPos> order, Consumer<BlockPos> retainFresh) {
-        List<BlockPos> snapshot = new ArrayList<>(new LinkedHashSet<>(retries));
+        // Preserve first-seen order for equal ranks. The same set excludes these
+        // positions from the fresh stream for the entire lifetime of this snapshot.
+        List<BlockPos> snapshot = new ArrayList<>(retries.size());
+        var retryKeys = new LongOpenHashSet(retries.size());
+        for (BlockPos pos : retries) {
+            if (retryKeys.add(pos.asLong())) snapshot.add(pos.immutable());
+        }
         snapshot.sort(order);
-        LongOpenHashSet retryKeys = new LongOpenHashSet();
-        snapshot.forEach(pos -> retryKeys.add(pos.asLong()));
         return new ScanCandidateIterable() {
             private int remaining = snapshot.size();
             private boolean preparedFresh;
@@ -53,7 +73,7 @@ public final class StableCandidateMerge {
                 this.exhausted = false;
                 return new Iterator<>() {
                     private Iterator<BlockPos> fresh;
-                    private final LongOpenHashSet emitted = new LongOpenHashSet();
+                    private final LongOpenHashSet seenFresh = new LongOpenHashSet();
                     private int retryIndex;
                     private BlockPos nextFresh;
                     private boolean freshFinished;
@@ -75,7 +95,8 @@ public final class StableCandidateMerge {
                                 break;
                             }
                             BlockPos candidate = this.fresh.next();
-                            if (!retryKeys.contains(candidate.asLong()) && !this.emitted.contains(candidate.asLong())) {
+                            long key = candidate.asLong();
+                            if (!retryKeys.contains(key) && this.seenFresh.add(key)) {
                                 this.nextFresh = candidate.immutable();
                                 // Source cursors advance at lookahead. Preserve the offered cell
                                 // in the owner's retry store if its action slice ends first.
@@ -93,14 +114,11 @@ public final class StableCandidateMerge {
                                 && (this.nextFresh == null
                                     || order.compare(snapshot.get(this.retryIndex), this.nextFresh) <= 0)) {
                             remaining--;
-                            BlockPos result = snapshot.get(this.retryIndex++);
-                            this.emitted.add(result.asLong());
-                            return result;
+                            return snapshot.get(this.retryIndex++);
                         }
                         BlockPos result = this.nextFresh;
                         this.nextFresh = null;
                         preparedFresh = false;
-                        this.emitted.add(result.asLong());
                         return result;
                     }
                 };

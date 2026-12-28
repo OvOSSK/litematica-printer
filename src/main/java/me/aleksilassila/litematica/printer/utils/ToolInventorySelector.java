@@ -21,29 +21,19 @@ public final class ToolInventorySelector {
     private ToolInventorySelector() {
     }
 
-    public static boolean switchToBestTool(Minecraft client, LocalPlayer player, BlockState blockState) {
-        ClientLevel level = client == null ? null : client.level;
-        BlockPos pos = player == null ? null : player.blockPosition();
-        return switchToBestTool(client, player, blockState, level, pos);
-    }
-
-    public static boolean switchToBestTool(
-            Minecraft client,
-            LocalPlayer player,
-            BlockState blockState,
-            ClientLevel level,
-            BlockPos pos
-    ) {
+    /** Returns the selected tool's original slot, distinguishing hotbar selection from a menu swap. */
+    public static int equipBestTool(Minecraft client, LocalPlayer player, BlockState blockState, ClientLevel level, BlockPos pos) {
         if (client == null || player == null || blockState == null || blockState.isAir()) {
-            return false;
+            return -1;
         }
         if (RuntimeAccess.get().inventorySwitchGuard().isWaiting()
                 || PlayerUtils.getAbilities(player).instabuild) {
-            return false;
+            return -1;
         }
 
         ItemStack currentStack = player.getMainHandItem();
-        float bestProgress = destroyProgress(player, level, pos, blockState, currentStack);
+        var comparison = PlayerUtils.compareTools(player, blockState, hardness(level, pos, blockState));
+        float bestProgress = comparison.progress(currentStack);
         boolean preferSilkTouch = ToolSelectionUtils.prefersSilkTouchForDrops(blockState);
         boolean bestHasSilkTouch = preferSilkTouch && ToolSelectionUtils.hasSilkTouch(currentStack);
         int bestSlot = -1;
@@ -52,13 +42,12 @@ public final class ToolInventorySelector {
         NonNullList<ItemStack> stacks = InventoryUtils.getMainStacks(player.getInventory());
         for (int slot = 0; slot < stacks.size(); slot++) {
             ItemStack stack = stacks.get(slot);
-            if (stack.isEmpty()) {
+            if (stack == currentStack || stack.isEmpty()) {
                 continue;
             }
-            float progress = destroyProgress(player, level, pos, blockState, stack);
+            float progress = comparison.progress(stack);
             boolean stackHasSilkTouch = preferSilkTouch && ToolSelectionUtils.hasSilkTouch(stack);
-            if ((stackHasSilkTouch && !bestHasSilkTouch)
-                    || stackHasSilkTouch == bestHasSilkTouch && progress > bestProgress) {
+            if (ToolSelectionUtils.isBetterTool(stackHasSilkTouch, progress, bestHasSilkTouch, bestProgress)) {
                 bestProgress = progress;
                 bestHasSilkTouch = stackHasSilkTouch;
                 bestSlot = slot;
@@ -66,14 +55,17 @@ public final class ToolInventorySelector {
             }
         }
 
-        if (bestSlot == -1 || bestStack.isEmpty()
-                || !InventoryUtils.setPickedItemToHand(bestSlot, bestStack, client)) {
-            return false;
-        }
-        if (!Inventory.isHotbarSlot(bestSlot)) {
+        if (bestSlot < 0 || bestStack.isEmpty()) return -1;
+        boolean hotbar = Inventory.isHotbarSlot(bestSlot);
+        ItemStack expected = hotbar ? bestStack.copy() : bestStack;
+        if (!InventoryUtils.setPickedItemToHand(bestSlot, bestStack, client)) return -1;
+        if (hotbar) {
+            if (client.player != player || InventoryUtils.getSelectedSlot(player.getInventory()) != bestSlot
+                    || !ItemStack.matches(expected, player.getMainHandItem())) return -1;
+        } else {
             RuntimeAccess.get().inventorySwitchGuard().markSwitchIfNeeded(bestStack);
         }
-        return true;
+        return bestSlot;
     }
 
     /** Finds an exact inventory slot; the caller supplies the centralized safety policy. */
@@ -89,7 +81,8 @@ public final class ToolInventorySelector {
         ItemStack current = player.getMainHandItem();
         boolean preferSilk = ToolSelectionUtils.prefersSilkTouchForDrops(state);
         boolean currentUsable = !replacement && usableSlot.test(selected);
-        float bestProgress = currentUsable ? destroyProgress(player, level, pos, state, current) : -1F;
+        var comparison = PlayerUtils.compareTools(player, state, hardness(level, pos, state));
+        float bestProgress = currentUsable ? comparison.progress(current) : -1F;
         boolean bestSilk = currentUsable && preferSilk && ToolSelectionUtils.hasSilkTouch(current);
         int bestSlot = -1;
         var stacks = InventoryUtils.getMainStacks(player.getInventory());
@@ -99,10 +92,10 @@ public final class ToolInventorySelector {
                     || replacement && !(stack.getItem() instanceof net.minecraft.world.item.DiggerItem) && !(stack.getItem() instanceof net.minecraft.world.item.SwordItem) && !(stack.getItem() instanceof ShearsItem)
                     || replacement && state.requiresCorrectToolForDrops() && !stack.isCorrectToolForDrops(state)
                     || !usableSlot.test(slot)) continue;
-            float progress = destroyProgress(player, level, pos, state, stack);
+            float progress = comparison.progress(stack);
             if (!(progress > 0F)) continue;
             boolean silk = preferSilk && ToolSelectionUtils.hasSilkTouch(stack);
-            if (silk && !bestSilk || silk == bestSilk && progress > bestProgress) {
+            if (ToolSelectionUtils.isBetterTool(silk, progress, bestSilk, bestProgress)) {
                 bestProgress = progress;
                 bestSilk = silk;
                 bestSlot = slot;
@@ -111,19 +104,9 @@ public final class ToolInventorySelector {
         return bestSlot;
     }
 
-    private static float destroyProgress(
-            LocalPlayer player,
-            ClientLevel level,
-            BlockPos pos,
-            BlockState state,
-            ItemStack stack
-    ) {
-        float hardness = level == null || pos == null
+    private static float hardness(ClientLevel level, BlockPos pos, BlockState state) {
+        return level == null || pos == null
                 ? state.getBlock().defaultDestroyTime()
                 : state.getDestroySpeed(level, pos);
-        if (hardness < 0.0F) return 0.0F;
-        if (hardness == 0.0F) return 1.0F;
-        int divisor = (!state.requiresCorrectToolForDrops() || stack.isCorrectToolForDrops(state)) ? 30 : 100;
-        return PlayerUtils.getBlockBreakingSpeed(player, state, stack) / hardness / (float) divisor;
     }
 }

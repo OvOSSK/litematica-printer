@@ -17,7 +17,8 @@ public final class ClientBlockUpdateRouter {
         runtime.scanEngine().invalidate(pos);
         runtime.events().publish(new RuntimeEvent.BlockUpdated(
                 pos.getX(), pos.getY(), pos.getZ()));
-        runtime.interactionUtils().confirmServerBlockUpdate(pos);
+        me.aleksilassila.litematica.printer.guide.guides.LeavesGuide.onServerBlockUpdate(runtime.client().level, pos, authoritativeState);
+        runtime.interactionUtils().confirmServerBlockUpdate(pos, authoritativeState.isAir());
         runtime.hudStats().confirmBlockUpdate(pos, authoritativeState);
     }
 }

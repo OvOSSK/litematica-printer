@@ -2,7 +2,11 @@ package me.aleksilassila.litematica.printer.enums;
 
 import me.aleksilassila.litematica.printer.printer.SchematicBlockContext;
 import me.aleksilassila.litematica.printer.utils.minecraft.BlockStateUtils;
-import net.minecraft.world.level.block.LiquidBlock;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.ComposterBlock;
+import net.minecraft.world.level.block.SnowLayerBlock;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.properties.Property;
 
 public enum BlockMatchResult {
@@ -27,8 +31,38 @@ public enum BlockMatchResult {
     CORRECT;
 
 
+    /** Compare placement settings while allowing automatic world transitions. */
+    public static boolean matchesPlacement(BlockState required, BlockState actual) {
+        if (required.equals(actual)) return true;
+        // The first item plants a shoot. Stacking or natural growth changes its form and foliage.
+        if (BlockStateUtils.isBambooPlant(required)) return BlockStateUtils.isBambooPlant(actual);
+        if (!required.is(actual.getBlock())) return false;
+        if (required.is(Blocks.COMPOSTER)) {
+            // A full composter always matures from level seven to eight.
+            return required.getValue(ComposterBlock.LEVEL) == 7 && actual.getValue(ComposterBlock.LEVEL) == 8;
+        }
+        if (required.is(Blocks.REPEATER)) {
+            return required.setValue(BlockStateProperties.POWERED, actual.getValue(BlockStateProperties.POWERED))
+                    .setValue(BlockStateProperties.LOCKED, actual.getValue(BlockStateProperties.LOCKED)).equals(actual);
+        }
+        if (required.is(Blocks.COMPARATOR)) {
+            return required.setValue(BlockStateProperties.POWERED, actual.getValue(BlockStateProperties.POWERED)).equals(actual);
+        }
+        return (required.is(Blocks.REDSTONE_LAMP) || required.is(Blocks.REDSTONE_TORCH)
+                || required.is(Blocks.REDSTONE_WALL_TORCH))
+                && required.setValue(BlockStateProperties.LIT, actual.getValue(BlockStateProperties.LIT)).equals(actual);
+    }
+
+    /** Wire strength can change between a print click and its receipt without changing the connections. */
+    public static boolean matchesPlacementConfirmation(BlockState expected, BlockState observed) {
+        if (expected.is(Blocks.REDSTONE_WIRE) && observed.is(Blocks.REDSTONE_WIRE)) {
+            return expected.setValue(BlockStateProperties.POWER, observed.getValue(BlockStateProperties.POWER)).equals(observed);
+        }
+        return matchesPlacement(expected, observed);
+    }
+
     public static BlockMatchResult compare(SchematicBlockContext context, Property<?>... propertiesToIgnore) {
-        if (context.requiredState.equals(context.currentState)) {
+        if (matchesPlacement(context.requiredState, context.currentState)) {
             return CORRECT;
         }
         if (context.requiredState.getBlock().equals(context.currentState.getBlock())) {
@@ -38,6 +72,8 @@ public enum BlockMatchResult {
             return WRONG_STATE;
         }
         if (!context.requiredState.isAir() && BlockStateUtils.isReplaceable(context.currentState)) {
+            if (context.currentState.getBlock() instanceof SnowLayerBlock
+                    && context.currentState.getValue(SnowLayerBlock.LAYERS) > 1) return WRONG_BLOCK;
             return MISSING;
         }
         return WRONG_BLOCK;

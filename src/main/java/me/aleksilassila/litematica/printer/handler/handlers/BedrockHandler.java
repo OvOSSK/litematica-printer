@@ -9,12 +9,15 @@ import me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockCandi
 import me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockController;
 import me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockEnvironment;
 import me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockInventory;
+import me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockScanMetrics;
 import me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockTargetBlocks;
 import me.aleksilassila.litematica.printer.I18n;
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
 import me.aleksilassila.litematica.printer.utils.minecraft.MessageUtils;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.item.Item;
+import net.minecraft.world.item.Items;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
@@ -25,12 +28,21 @@ public class BedrockHandler extends FeatureModuleBase {
             ResourceLease.CONTAINER, ResourceLease.INTERACTION
     };
     private final BedrockCandidatePlanner candidatePlanner;
+    private final BedrockScanMetrics scanMetrics;
     private boolean materialsPrepared;
+    private boolean discoverBeforeRestock;
     private boolean controllerTickStarted;
 
     public BedrockHandler(PrinterRuntime runtime) {
         super(runtime, "bedrock", PrintModeType.BEDROCK, Configs.Hotkeys.BEDROCK, null, true);
-        this.candidatePlanner = new BedrockCandidatePlanner(this.scanEngine, this.litematica);
+        this.scanMetrics = runtime.bedrockEngine().scanMetrics();
+        this.candidatePlanner = new BedrockCandidatePlanner(this.scanEngine, this.litematica, this.scanMetrics);
+    }
+
+    @Override
+    protected void onInventoryAvailabilityChanged() {
+        this.scanMetrics.inventoryReset();
+        super.onInventoryAvailabilityChanged();
     }
 
     @Override
@@ -62,7 +74,26 @@ public class BedrockHandler extends FeatureModuleBase {
         // can acquire its inventory/hand leases or start a strong reconciliation.
         BedrockController.beginTick(this.canMutateController());
         this.controllerTickStarted = true;
-        this.materialsPrepared = this.canMutateController() && BedrockController.prepareMaterials();
+        // Scan with the existing budget before borrowing a machine's supplies. An empty
+        // selection after the last machine must not fetch the just-returned leftovers again.
+        this.discoverBeforeRestock = false;
+        if (!this.canMutateController()) {
+            this.materialsPrepared = false;
+            return;
+        }
+        if (BedrockController.awaitingSupplies() && !BedrockController.hasActiveWork()) {
+            var scope = this.playerInteractionBox.get();
+            if (scope != null && this.candidatePlanner.hasPendingCandidates()) {
+                this.candidatePlanner.retainSupplyCandidates(scope, this.level);
+            }
+            this.discoverBeforeRestock = !this.candidatePlanner.hasPendingCandidates();
+        }
+        this.materialsPrepared = this.discoverBeforeRestock || BedrockController.prepareMaterials();
+    }
+
+    public boolean needsMaterial(Item item) {
+        return (item == Items.PISTON || item == Items.REDSTONE_TORCH || item == Items.SLIME_BLOCK)
+                && (this.candidatePlanner.hasPendingCandidates() || BedrockController.hasActiveWork());
     }
 
     @Override
@@ -78,7 +109,7 @@ public class BedrockHandler extends FeatureModuleBase {
         String warning = BedrockInventory.warningMessage();
         if (warning != null) {
             MessageUtils.setOverlayMessage(me.aleksilassila.litematica.printer.utils.minecraft.StringUtils.translatable(warning));
-            if (this.materialsPrepared && !BedrockController.hasActiveWork()) {
+            if (this.materialsPrepared && !this.discoverBeforeRestock && !BedrockController.hasActiveWork()) {
                 BedrockController.clearHorizontalLookState();
                 return false;
             }
@@ -89,6 +120,7 @@ public class BedrockHandler extends FeatureModuleBase {
     @Override
     protected boolean canIterate() {
         if (this.candidatePlanner.refreshEligibility(this.level, this.player)) this.requestFullScan();
+        if (this.discoverBeforeRestock) return true;
         // A full active-target lane may temporarily reject new submissions, but it must not
         // prevent already discovered candidates from reaching the controller. Previously this
         // gate made the last cached bedrock positions wait until player movement rebuilt the
@@ -115,6 +147,7 @@ public class BedrockHandler extends FeatureModuleBase {
     @Override
     protected void onRuntimeReset() {
         this.materialsPrepared = false;
+        this.discoverBeforeRestock = false;
         this.controllerTickStarted = false;
         this.candidatePlanner.reset();
         BedrockController.reset();
@@ -132,7 +165,7 @@ public class BedrockHandler extends FeatureModuleBase {
                 this.level,
                 this.player,
                 this.getMaxEffectiveExecutionsPerTick(),
-                this.getScanGuardLimit()
+                this.getScanGuardLimit(), this.discoverBeforeRestock
         );
     }
 

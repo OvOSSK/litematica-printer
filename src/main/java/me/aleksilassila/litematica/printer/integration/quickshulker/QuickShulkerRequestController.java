@@ -1,61 +1,100 @@
 package me.aleksilassila.litematica.printer.integration.quickshulker;
 
-import me.aleksilassila.litematica.printer.Reference;
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import me.aleksilassila.litematica.printer.utils.mods.ModLoadUtils;
 import me.aleksilassila.litematica.printer.utils.mods.ShulkerUtils;
 import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.integration.inventory.MaterialRequest;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
 import me.aleksilassila.litematica.printer.utils.mods.TakeItOutUtils;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.client.player.LocalPlayer;
-import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ClickType;
-import net.minecraft.world.inventory.Slot;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 
 import java.util.HashSet;
-import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.Collection;
 import java.util.List;
-import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.TimeUnit;
+import java.util.function.LongSupplier;
 
 public final class QuickShulkerRequestController {
+    final Minecraft client;
+    final OrderedStorageController orderedStorage;
+    final QuickShulkerContainerSession containerSession = new QuickShulkerContainerSession();
+    final CarriedShulkerStock carriedStock = new CarriedShulkerStock();
+    int shulkerCooldown = 0;
+    int openHandlerTimeout = 0;
+    static final int OPEN_HANDLER_MAX_TIMEOUT_TICKS = 40;
+    final LongSupplier nanoTime = System::nanoTime;
+    PendingOpen pendingOpen;
 
-    private final Minecraft client;
-    private final OrderedStorageController orderedStorage;
-    private final QuickShulkerContainerSession containerSession = new QuickShulkerContainerSession();
-    private int shulkerCooldown = 0;
-    private int openHandlerTimeout = 0;
-    private static final int OPEN_HANDLER_TIMEOUT_TICKS = 10;
-    private static final int OPEN_HANDLER_MAX_TIMEOUT_TICKS = 40;
+    record PendingOpen(LocalPlayer player, ClientLevel level, ClientPacketListener connection,
+                               long sentAt, long waitNanos, MaterialRequest.Source source, boolean closeOnly) {
+        static PendingOpen sent(Minecraft client, long now, MaterialRequest.Source source) {
+            var player = client.player;
+            var connection = client.getConnection();
+            var id = player.getUUID();
+            var info = id != null && connection != null ? connection.getPlayerInfo(id) : null;
+            int latency = info == null ? 0 : info.getLatency();
+            // Allow server scheduling and jitter even on a fast link. Sample RTT once per OPEN.
+            long waitMillis = latency <= 0 ? 3000L : Math.max(2000L, Math.min(6000L, 1000L + 3L * latency));
+            return new PendingOpen(player, client.level, connection, now, TimeUnit.MILLISECONDS.toNanos(waitMillis), source, false);
+        }
+    }
 
-    private final HashSet<Item> lastNeedItemList = new LinkedHashSet<>();
-    private boolean isOpenHandler;
-    private boolean emptyShulkerOnly;
-    private boolean externalRequestAllowed;
-    private int shulkerInventoryMenuSlot = -1;
-    private int automatedContainerId = -1;
-    private final ConfirmedInventorySwap transfer = new ConfirmedInventorySwap();
-    private final InventorySyncDrain cancellation = new InventorySyncDrain();
-    private AbstractContainerMenu transferMenu;
-    private Object transferConnection;
-    private boolean clearingHotbar;
-    private int targetHotbarSlot = -1;
-    private int movedInventorySlot = -1;
-    private int extractionSlot = -1;
-    private ItemStack extractedStack = ItemStack.EMPTY;
-    private ItemStack sourceShulker = ItemStack.EMPTY;
+    final HashSet<Item> lastNeedItemList = new LinkedHashSet<>();
+    final Set<Item> printSpaceWaits = new HashSet<>();
+    boolean isOpenHandler;
+    boolean waitingForOpenCooldown;
+    boolean recheckAfterReturn;
+    boolean emptyShulkerOnly;
+    MaterialRequest materialRequest;
+    java.util.function.BooleanSupplier deferredPrintTarget;
+    long expiredPrintToken;
+    long supplyReturnToken;
+    boolean ordinaryPrint;
+    PrintShulkerBatch printBatch;
+    boolean stoppingPrintBatch;
+    boolean openingForSupplyReturn;
+    boolean useSeparateReturn;
+    boolean externalRequestAllowed;
+    int shulkerInventoryMenuSlot = -1;
+    int reservedSourceSlots;
+    int firstSourceSlot;
+    int automatedContainerId = -1;
+    final ConfirmedInventorySwap transfer = new ConfirmedInventorySwap();
+    final InventorySyncDrain cancellation = new InventorySyncDrain();
+    AbstractContainerMenu transferMenu;
+    Object transferConnection;
+    MaterialRequest.Source transferSource;
+    boolean clearingHotbar;
+    int targetHotbarSlot = -1;
+    int movedInventorySlot = -1;
+    int extractionSlot = -1;
+    ItemStack extractedStack = ItemStack.EMPTY;
+    OrderedStorageEntry storedCounterpart;
 
     public QuickShulkerRequestController(Minecraft client) {
         this.client = client;
-        this.orderedStorage = new OrderedStorageController(client, () -> this.lastNeedItemList, this.containerSession);
+        this.orderedStorage = new OrderedStorageController(client, () -> this.lastNeedItemList, () -> this.materialRequest, this.containerSession);
     }
 
     OrderedStorageController orderedStorage() {
         return this.orderedStorage;
+    }
+
+    Set<Item> takePrintSpaceWaits() {
+        if (this.printSpaceWaits.isEmpty()) return Set.of();
+        Set<Item> waiting = Set.copyOf(this.printSpaceWaits);
+        this.printSpaceWaits.clear();
+        return waiting;
     }
 
     public void requestItem(Item item) {
@@ -64,11 +103,35 @@ public final class QuickShulkerRequestController {
         }
     }
 
-    public void requestItems(Collection<Item> items) {
-        requestItems(items, false);
+    public void requestItems(MaterialRequest request) {
+        if (this.materialRequest == null || this.materialRequest.token() != request.token()) {
+            this.deferredPrintTarget = null;
+            this.ordinaryPrint = false;
+            this.supplyReturnToken = 0L;
+            this.recheckAfterReturn = false;
+        }
+        requestItems(request.acceptedItems(), request.emptyShulkerOnly());
+        this.materialRequest = request;
     }
 
+    public boolean guardUnopenedPrint(MaterialRequest request, java.util.function.BooleanSupplier stillReachable) {
+        if (this.materialRequest != request || request.source() != MaterialRequest.Source.PRINT) return false;
+        this.ordinaryPrint = true;
+        if ((!this.isOpenHandler || this.openingForSupplyReturn) && this.deferredPrintTarget == null) {
+            this.deferredPrintTarget = stillReachable;
+            return this.waitingForOpenCooldown;
+        }
+        return false;
+    }
+
+    public boolean expiredPrint(long token) {
+        return this.expiredPrintToken == token;
+    }
+
+    boolean waitingForPrintBatch() { return this.printBatch != null; }
+
     public void requestItems(Collection<Item> items, boolean emptyShulkerOnly) {
+        this.materialRequest = null;
         this.emptyShulkerOnly = emptyShulkerOnly;
         if (items == null) return;
         for (Item item : items) {
@@ -81,91 +144,109 @@ public final class QuickShulkerRequestController {
     }
 
     public boolean switchItem() {
-        if (this.cancellation.active() || this.orderedStorage.isDraining()) return true;
-        if (!this.lastNeedItemList.isEmpty() && !this.isOpenHandler) {
-            LocalPlayer player = client.player;
-            if (player == null) {
-                clearSwitchRequest();
-                return false;
-            }
-            AbstractContainerMenu sc = player.containerMenu;
-            if (!sc.equals(player.inventoryMenu)) return true;
-            if (Configs.Placement.STORE_ORDERLY.getBooleanValue()
-                    && Configs.Placement.QUICK_SHULKER.getBooleanValue()
-                    && this.orderedStorage.tryRestoreForInventoryPressure()) {
-                return true;
-            }
-
-            if (Configs.Placement.QUICK_SHULKER.getBooleanValue()) {
-                if (this.openShulker(this.lastNeedItemList)) {
-                    return true;
-                }
-            }
-            clearSwitchRequest();
-        }
-        return false;
+        return QuickShulkerOpening.switchItem(this);
     }
 
     public boolean hasPendingSwitchRequest() {
         return this.cancellation.active() || ShulkerUtils.isRecovering() || this.isOpenHandler || !this.lastNeedItemList.isEmpty() || this.orderedStorage.hasPendingRestore();
     }
 
+    boolean waitingForOpenCooldown() {
+        return this.waitingForOpenCooldown && !this.isCancelling() && !this.isOpenHandler
+                && !this.orderedStorage.hasPendingRestore() && !ShulkerUtils.isRecovering();
+    }
+
+    boolean awaitingPrintSpace() {
+        return this.materialRequest != null && this.materialRequest.source() == MaterialRequest.Source.PRINT
+                && !this.isOpenHandler && !this.lastNeedItemList.isEmpty();
+    }
+
     public boolean shouldPauseForSwitchRequest() {
         return (Configs.Core.WORK_SWITCH.getBooleanValue() || this.externalRequestAllowed)
                 && Configs.Placement.QUICK_SHULKER.getBooleanValue()
-                && hasPendingSwitchRequest();
+                && hasPendingSwitchRequest() && !this.waitingForOpenCooldown();
     }
 
     public void onContainerOpen(int containerId, net.minecraft.world.inventory.MenuType<?> type) {
-        if (this.isOpenHandler || this.orderedStorage.isWaitingForRestoreContainer()) {
-            this.containerSession.opened(containerId, type);
-            QuickShulkerDiagnostics.log("open-candidate menu=" + containerId + " type=" + type);
-        }
+        QuickShulkerOpening.onContainerOpen(this, containerId, type);
     }
 
     public boolean confirmContainer(int containerId, java.util.List<ItemStack> items, ItemStack carried) {
-        if (!this.isOpenHandler && !this.orderedStorage.isWaitingForRestoreContainer()) return false;
-        if (this.containerSession.owns(containerId)) return true;
-        if (!this.containerSession.isCandidate(containerId)) return false;
-        if (!this.containerSession.confirm(containerId, items, carried)) {
-            QuickShulkerDiagnostics.log("open-rejected contents differ from source box menu=" + containerId);
-            // This is not our container: do not hide it, click it, close it or discard cursor ownership.
-            this.orderedStorage.reset();
-            clearSwitchRequest();
-            this.containerSession.reset();
-            ShulkerUtils.recoverFailedOpen();
-            return false;
-        }
-        this.automatedContainerId = containerId;
-        this.orderedStorage.onContainerOpen(containerId);
-        ShulkerUtils.clearOpenAttempt();
-        ModLoadUtils.closeScreen = 0;
-        QuickShulkerDiagnostics.log("open-confirmed menu=" + containerId);
-        // Only hide the screen after the server contents identify the expected box.
-        // Removing this screen does not send a container-close packet (unlike onClose()).
-        var screen = client.screen;
-        if (screen instanceof net.minecraft.client.gui.screens.inventory.AbstractContainerScreen<?> container
-                && container.getMenu().containerId == containerId) {
-            client.setScreen(null);
-        }
-        return true;
+        return QuickShulkerOpening.confirmContainer(this, containerId, items, carried);
+    }
+
+    public boolean shouldSuppressContainerScreen(Screen screen) {
+        return QuickShulkerOpening.shouldSuppressContainerScreen(this, screen);
     }
 
     public boolean shouldSuppressContainerScreen(int containerId) {
-        LocalPlayer player = client.player;
-        return (Configs.Core.WORK_SWITCH.getBooleanValue() || this.externalRequestAllowed)
-                && Configs.Placement.QUICK_SHULKER.getBooleanValue()
-                && player != null
-                && !player.containerMenu.equals(player.inventoryMenu)
-                && containerId == this.automatedContainerId
-                && (this.isOpenHandler || this.orderedStorage.isWaitingForRestoreContainer());
+        return QuickShulkerOpening.shouldSuppressContainerScreen(this, containerId);
     }
 
     public void setExternalRequestAllowed(boolean allowed) {
         this.externalRequestAllowed = allowed;
     }
 
+    MaterialRequest.Source requestSource() {
+        if (this.materialRequest != null) return this.materialRequest.source();
+        // Old item-only callers have no typed request. Capture their permission at dispatch.
+        return this.externalRequestAllowed ? MaterialRequest.Source.PICK_BLOCK : MaterialRequest.Source.OTHER;
+    }
+
+    boolean hasUnsettledWithdrawal() {
+        return this.printBatch != null || this.transfer.active() && QuickShulkerWithdrawal.isTransferScopeCurrent(this)
+                && this.transferSource != MaterialRequest.Source.PICK_BLOCK;
+    }
+
+    ItemStack playerStackBeforeWithdrawal(int slot) {
+        if (this.printBatch != null) return this.printBatch.transaction.playerStackBeforeSentSwap(slot);
+        return this.clearingHotbar && slot == this.targetHotbarSlot ? this.transfer.targetBefore() : null;
+    }
+
+    void cancelPendingWorkOpen() {
+        var open = this.pendingOpen;
+        if (open == null || open.closeOnly() || open.source() == MaterialRequest.Source.PICK_BLOCK) return;
+        // The server can still open the box after WORK stops. Keep its identity until the reply.
+        this.pendingOpen = new PendingOpen(open.player(), open.level(), open.connection(), open.sentAt(), open.waitNanos(), open.source(), true);
+    }
+
+    boolean closingPendingOpen() { return this.pendingOpen != null && this.pendingOpen.closeOnly(); }
+
+    void stopProductionForReturns() {
+        this.printSpaceWaits.clear();
+        this.lastNeedItemList.clear();
+        this.recheckAfterReturn = false;
+        if (this.printBatch != null) {
+            this.stoppingPrintBatch = true;
+            this.printBatch.transaction.cancelRemaining();
+            return;
+        }
+        if (this.orderedStorage.hasPendingRestore()) {
+            // The current open/click belongs to a return. Keep its menu identity and cursor recovery.
+            this.externalRequestAllowed = false;
+        } else if (hasUnsettledWithdrawal()) {
+            // A SWAP already on the wire may have succeeded. Wait for the authoritative snapshot
+            // before registering it, without selecting a tool or sending another extraction.
+            this.cancellation.begin(this.transferMenu, this.transferConnection);
+            this.isOpenHandler = false;
+            tickCancellation();
+        } else {
+            resetRuntime();
+        }
+    }
+
     public void resetRuntime() {
+        this.printSpaceWaits.clear();
+        if (closingPendingOpen()) {
+            this.lastNeedItemList.clear();
+            this.externalRequestAllowed = false;
+            return;
+        }
+        if (this.printBatch != null) {
+            this.stoppingPrintBatch = true;
+            this.printBatch.transaction.cancelRemaining();
+            return;
+        }
         if (this.transfer.active() && client != null && client.player != null) {
             this.cancellation.begin(this.transferMenu, this.transferConnection);
         }
@@ -178,214 +259,91 @@ public final class QuickShulkerRequestController {
         tickCancellation();
     }
 
-    public boolean isCancelling() { return this.cancellation.active(); }
+    public boolean isCancelling() { return this.cancellation.active() || this.stoppingPrintBatch || closingPendingOpen(); }
 
     /** A new world/connection cannot inherit either a menu ID or a queued cleanup click. */
     public void discardForClientScopeChange() {
+        this.containerSession.discard();
         this.cancellation.reset();
         clearSwitchRequest();
     }
 
     public void tickCancellation() {
+        if (closingPendingOpen()) {
+            QuickShulkerOpening.expirePendingOpen(this);
+            return;
+        }
+        if (this.stoppingPrintBatch) {
+            QuickShulkerWithdrawal.completePrintBatch(this);
+            return;
+        }
         if (!this.cancellation.active()) return;
         var menu = client == null || client.player == null ? null : client.player.containerMenu;
         var connection = client == null ? null : client.getConnection();
         if (this.cancellation.needsRequest(menu, connection)) {
             this.cancellation.requested(menu);
-            QuickShulkerDiagnostics.log("cancel-sync-request menu=" + menu.containerId);
+            if (PrinterDebug.INVENTORY_RECOVERY.sample()) PrinterDebug.log("box cancel requested sync menu={}", menu.containerId);
             QuickShulkerClicks.requestFullSync(menu);
         }
     }
 
-    public boolean finishCancellation(int containerId, int size) {
+    public boolean finishCancellation(int containerId, List<ItemStack> items, ItemStack carried) {
+        if (closingPendingOpen()) {
+            if (!confirmContainer(containerId, items, carried)) return false;
+            closeAutomatedContainer();
+            clearSwitchRequest();
+            return true;
+        }
         if (!this.cancellation.active() || client == null || client.player == null) return false;
         var menu = client.player.containerMenu;
-        if (!this.cancellation.accepts(menu, client.getConnection(), containerId, size)) return false;
+        if (!this.cancellation.accepts(menu, client.getConnection(), containerId, items.size())) return false;
         boolean close = this.cancellation.owns(menu) && menu != client.player.inventoryMenu;
+        if (this.transfer.active()) {
+            if (close && this.orderedStorage.returnsEnabled() && QuickShulkerWithdrawal.isTransferScopeCurrent(this)
+                    && this.transfer.confirmed() && menu.getCarried().isEmpty()
+                    && this.containerSession.ownsCurrentMenu()) {
+                if (this.clearingHotbar) this.orderedStorage.moveTrackedItem(targetHotbarSlot, movedInventorySlot);
+                else QuickShulkerWithdrawal.finishWithdrawal(this, true);
+            }
+            clearSwitchRequest();
+            this.orderedStorage.finishStoppedWithdrawal();
+        }
         this.cancellation.reset();
-        QuickShulkerDiagnostics.log("cancel-synchronized menu=" + containerId);
         if (close) client.player.closeContainer();
         return true;
     }
 
     public void switchInv() {
-        LocalPlayer player = client.player;
-        if (player == null || client.gameMode == null || transfer.active()) return;
-        AbstractContainerMenu menu = player.containerMenu;
-        if (menu == player.inventoryMenu || menu.containerId != automatedContainerId
-                || !menu.getCarried().isEmpty()) return;
-        for (int source = 0; source < menu.slots.size(); source++) {
-            Slot slot = menu.slots.get(source);
-            if (slot.container == player.getInventory() || !lastNeedItemList.contains(slot.getItem().getItem())
-                    || this.emptyShulkerOnly && !me.aleksilassila.litematica.printer.integration.inventory.MaterialRequest.isEmptyShulker(slot.getItem())) continue;
-            TargetChoice choice = selectTarget(menu, shulkerInventoryMenuSlot);
-            if (choice == null) continue;
-            Slot target = menu.slots.get(choice.target());
-            if (!slot.mayPickup(player) || !target.mayPlace(slot.getItem())
-                    || target.getMaxStackSize(slot.getItem()) < slot.getItem().getCount()) continue;
-            if (choice.emptyMainSlot() < 0 && !target.getItem().isEmpty()
-                    && (!target.mayPickup(player) || !slot.mayPlace(target.getItem())
-                    || slot.getMaxStackSize(target.getItem()) < target.getItem().getCount())) continue;
-            targetHotbarSlot = choice.hotbar();
-            if (choice.emptyMainSlot() >= 0) {
-                clearingHotbar = true;
-                movedInventorySlot = menu.slots.get(choice.emptyMainSlot()).getContainerSlot();
-                beginSwap(menu, choice.emptyMainSlot(), choice.target(), choice.hotbar());
-                return;
-            }
-            clearingHotbar = false;
-            extractionSlot = source;
-            extractedStack = slot.getItem().copy();
-            sourceShulker = player.inventoryMenu.slots.get(shulkerInventoryMenuSlot).getItem().copy();
-            beginSwap(menu, source, choice.target(), choice.hotbar());
-            return;
-        }
-        closeAutomatedContainer();
-        clearSwitchRequest();
-    }
-
-    private record TargetChoice(int hotbar, int target, int emptyMainSlot) { }
-
-    private TargetChoice selectTarget(AbstractContainerMenu menu, int sourceMenuSlot) {
-        LocalPlayer player = client.player;
-        if (player == null) return null;
-        String[] configuredSlots = fi.dy.masa.litematica.config.Configs.Generic.PICK_BLOCKABLE_SLOTS.getStringValue().split(",");
-        // Exhaust configured empty targets before considering a swap to clear an occupied one.
-        for (int pass = 0; pass < 2; pass++) {
-            for (String configured : configuredSlots) {
-                int hotbar;
-                try { hotbar = Integer.parseInt(configured.trim()) - 1; }
-                catch (NumberFormatException ignored) { continue; }
-                if (hotbar < 0 || hotbar >= 9) continue;
-                if (!me.aleksilassila.litematica.printer.mixin.printer.litematica.InventoryUtilsAccessor
-                        .canPickToSlot(player.getInventory(), hotbar)) continue;
-                // Validate the final destination, not a configured slot which is subsequently replaced.
-                if (!QuickShulkerSupport.isSafeHotbarTarget(hotbar, sourceMenuSlot,
-                        player.getInventory().getItem(hotbar))) continue;
-                int target = findPlayerSlot(menu, hotbar);
-                if (target < 0) continue;
-                boolean emptyTarget = menu.slots.get(target).getItem().isEmpty();
-                if (emptyTarget != (pass == 0)) continue;
-                if (emptyTarget) return new TargetChoice(hotbar, target, -1);
-                for (int i = 0; i < menu.slots.size(); i++) {
-                    Slot candidate = menu.slots.get(i);
-                    if (candidate.container == player.getInventory() && candidate.getContainerSlot() >= 9
-                            && candidate.getContainerSlot() < 36 && candidate.getItem().isEmpty()
-                            && candidate.getContainerSlot() != sourceMenuSlot) {
-                        return new TargetChoice(hotbar, target, i);
-                    }
-                }
-                // With no free inventory slot, exchange this ordinary stack with the requested
-                // stack in the box. The real source slot is validated again before sending SWAP.
-                return new TargetChoice(hotbar, target, -1);
-            }
-        }
-        return null;
-    }
-
-    private static int findPlayerSlot(AbstractContainerMenu menu, int inventorySlot) {
-        for (int i = 0; i < menu.slots.size(); i++) {
-            Slot slot = menu.slots.get(i);
-            if (slot.container instanceof net.minecraft.world.entity.player.Inventory
-                    && slot.getContainerSlot() == inventorySlot) return i;
-        }
-        return -1;
+        QuickShulkerWithdrawal.switchInv(this);
     }
 
     private void beginSwap(AbstractContainerMenu menu, int source, int target, int hotbar) {
-        this.transferMenu = menu;
-        this.transferConnection = client.getConnection();
-        transfer.begin(menu.containerId, source, target,
-                menu.slots.get(source).getItem(), menu.slots.get(target).getItem());
-        openHandlerTimeout = OPEN_HANDLER_MAX_TIMEOUT_TICKS;
-        QuickShulkerDiagnostics.log("swap-send menu=" + menu.containerId + " revision=" + menu.getStateId()
-                + " source=" + source + " target=" + target + " hotbar=" + hotbar
-                + " sourceStack=" + QuickShulkerDiagnostics.stack(menu.slots.get(source).getItem())
-                + " targetStack=" + QuickShulkerDiagnostics.stack(menu.slots.get(target).getItem()));
-        QuickShulkerClicks.send(menu, source, hotbar, ClickType.SWAP);
+        QuickShulkerWithdrawal.beginSwap(this, menu, source, target, hotbar);
     }
 
     public void onSlotUpdate(int containerId, int slot, ItemStack stack) {
-        if (transfer.active() && isTransferScopeCurrent()) {
-            QuickShulkerDiagnostics.log("slot-reply menu=" + containerId + " slot=" + slot
-                    + " stack=" + QuickShulkerDiagnostics.stack(stack));
-            transfer.observe(containerId, slot, stack);
-        }
+        QuickShulkerWithdrawal.onSlotUpdate(this, containerId, slot, stack);
     }
 
-    private boolean isTransferScopeCurrent() {
-        return client != null && client.player != null
-                && client.player.containerMenu == this.transferMenu
-                && this.transferConnection != null && client.getConnection() == this.transferConnection;
+    void observePlayerInventorySnapshot(int containerId, int size) {
+        QuickShulkerWithdrawal.observePlayerInventorySnapshot(this, containerId, size);
     }
 
     void completeTransfer() {
-        if (!transfer.confirmed() || !isTransferScopeCurrent()) return;
-        LocalPlayer player = client.player;
-        if (player == null || player.containerMenu.containerId != automatedContainerId
-                || !player.containerMenu.getCarried().isEmpty()) return;
-        transfer.reset();
-        QuickShulkerDiagnostics.log("swap-confirmed menu=" + automatedContainerId + " clearing=" + clearingHotbar);
-        if (clearingHotbar) {
-            orderedStorage.moveTrackedItem(targetHotbarSlot, movedInventorySlot);
-            switchInv();
-            return;
-        }
-        orderedStorage.newItem(extractedStack, sourceShulker, extractionSlot,
-                shulkerInventoryMenuSlot, targetHotbarSlot);
-        me.aleksilassila.litematica.printer.utils.InventoryUtils.setSelectedSlot(player.getInventory(), targetHotbarSlot);
-        // The swap is authoritative; ordered hotbar selection precedes subsequent interactions.
-        me.aleksilassila.litematica.printer.utils.InventoryUtils.syncSelectedHotbarSlot();
-        closeAutomatedContainer();
-        clearSwitchRequest();
+        QuickShulkerWithdrawal.completeTransfer(this);
+    }
+
+    void observeTransferSnapshot(int id, List<ItemStack> items, ItemStack cursor) {
+        QuickShulkerWithdrawal.observeTransferSnapshot(this, id, items, cursor);
+    }
+
+    boolean isPrintWithdrawal() {
+        return this.materialRequest == null ? me.aleksilassila.litematica.printer.utils.ConfigUtils.isPrintMode()
+                : this.materialRequest.source() == MaterialRequest.Source.PRINT;
     }
 
     private boolean openShulker(HashSet<Item> items) {
-        Map<Integer, List<ItemStack>> decoded = items.size() > 1 ? new HashMap<>() : null;
-        for (Item item : items) {
-            AbstractContainerMenu sc = Minecraft.getInstance().player.inventoryMenu;
-            for (int i = 9; i < sc.slots.size(); i++) {
-                ItemStack stack = sc.slots.get(i).getItem();
-                String itemid = BuiltInRegistries.ITEM.getKey(stack.getItem()).toString();
-                if (itemid.contains("shulker_box") && stack.getCount() == 1) {
-                    var items1 = decoded == null ? null : decoded.get(i);
-                    if (items1 == null) {
-                        items1 = fi.dy.masa.malilib.util.InventoryUtils.getStoredItems(stack, -1);
-                        if (decoded != null) decoded.put(i, items1);
-                    }
-                    if (items1.stream().anyMatch(s1 -> s1.getItem().equals(item)
-                            && (!this.emptyShulkerOnly || me.aleksilassila.litematica.printer.integration.inventory.MaterialRequest.isEmptyShulker(s1)))) {
-                        // Recheck live inventory/configuration for every external opening attempt.
-                        if (selectTarget(sc, i) == null) continue;
-                        // Cooldown limits opening, not a pure lookup that can release missing materials.
-                        if (shulkerCooldown > 0) return true;
-                        try {
-                            shulkerInventoryMenuSlot = i;
-                            QuickShulkerDiagnostics.log("open-send source=" + i + " wanted=" + item
-                                    + " mode=" + Configs.Placement.QUICK_SHULKER_MODE.getOptionListValue());
-                            this.containerSession.begin(stack, Configs.Placement.QUICK_SHULKER_MODE.getOptionListValue()
-                                    == me.aleksilassila.litematica.printer.enums.QuickShulkerModeType.CLICK_SLOT);
-                            // An optional mod may mutate inventory even when opening fails.
-                            // Reuse is confined to the pure query between external attempts.
-                            if (decoded != null) decoded.clear();
-                            if (!ShulkerUtils.openShulker(stack, shulkerInventoryMenuSlot)) {
-                                this.containerSession.reset();
-                                shulkerInventoryMenuSlot = -1;
-                                continue;
-                            }
-                            ModLoadUtils.closeScreen++;
-                            this.isOpenHandler = true;
-                            openHandlerTimeout = OPEN_HANDLER_TIMEOUT_TICKS;
-                            shulkerCooldown = Configs.Placement.QUICK_SHULKER_COOLDOWN.getIntegerValue();
-                            return true;
-                        } catch (Exception e) {
-                            Reference.LOGGER.warn("Quick Shulker open failed at inventory slot {}", i, e);
-                        }
-                    }
-                }
-            }
-        }
-        return false;
+        return QuickShulkerOpening.openShulker(this, items);
     }
 
     public void tick() {
@@ -405,8 +363,9 @@ public final class QuickShulkerRequestController {
             this.automatedContainerId = -1;
             this.containerSession.reset();
         }
-        if (this.isOpenHandler && this.openHandlerTimeout > 0 && --this.openHandlerTimeout <= 0) {
-            QuickShulkerDiagnostics.log("timeout menu=" + automatedContainerId + " transfer=" + transfer.active());
+        if (QuickShulkerOpening.expirePendingOpen(this)) return;
+        if (this.isOpenHandler && this.printBatch == null && this.openHandlerTimeout > 0 && --this.openHandlerTimeout <= 0) {
+            if (PrinterDebug.BOX_TIMEOUT.sample()) PrinterDebug.log("box timeout menu={} transfer={}", automatedContainerId, transfer.active());
             resetRuntime();
             return;
         }
@@ -423,15 +382,29 @@ public final class QuickShulkerRequestController {
         }
     }
 
-    private void clearSwitchRequest() {
+    void clearSwitchRequest() {
+        this.pendingOpen = null;
+        this.waitingForOpenCooldown = false;
+        this.recheckAfterReturn = false;
+        this.ordinaryPrint = false;
+        this.supplyReturnToken = 0L;
+        this.openingForSupplyReturn = false;
+        this.useSeparateReturn = false;
+        this.stoppingPrintBatch = false;
+        this.printBatch = null;
+        this.deferredPrintTarget = null;
         this.transfer.reset();
         this.transferMenu = null;
         this.transferConnection = null;
+        this.transferSource = null;
         this.extractedStack = ItemStack.EMPTY;
-        this.sourceShulker = ItemStack.EMPTY;
+        this.storedCounterpart = null;
         this.shulkerInventoryMenuSlot = -1;
+        this.reservedSourceSlots = 0;
+        this.firstSourceSlot = 0;
         this.lastNeedItemList.clear();
         this.emptyShulkerOnly = false;
+        this.materialRequest = null;
         this.isOpenHandler = false;
         this.openHandlerTimeout = 0;
         if (!this.orderedStorage.isWaitingForRestoreContainer()) {
@@ -441,11 +414,12 @@ public final class QuickShulkerRequestController {
         }
     }
 
-    private void closeAutomatedContainer() {
+    void closeAutomatedContainer() {
         LocalPlayer player = this.client == null ? null : this.client.player;
         if (player != null
                 && !player.containerMenu.equals(player.inventoryMenu)
-                && player.containerMenu.containerId == this.automatedContainerId) {
+                && player.containerMenu.getCarried().isEmpty()
+                && this.containerSession.ownsCurrentMenu()) {
             player.closeContainer();
         }
     }

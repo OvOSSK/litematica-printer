@@ -1,0 +1,16 @@
+2026-12-29 / Minecraft 1.20.1 Fabric
+Hana neko.4 / Fabric 1.20.1
+Java 17, Gradle 8.5, Loom 1.5.8. Build passed, 124 JUnit tests passed.
+
+Isolated single-player test using the remapped release JARs
+Fabric Loader 0.20.1, Fabric API 0.92.12, Carpet 1.4.112, MaLiLib 0.16.3,
+Litematica 0.15.4 and Tweakeroo 0.17.1.
+Neko 1.0.19, Neko Client 0.5.9.1 and Hana 0.7.2.1-hana-neko.4.
+
+- Printed a 2 x 2 stone schematic in survival. The server counted four
+  placed blocks and no stone left out of the four provided.
+- Verified the bucket selection predicate with water and ice modes enabled.
+- Switched from a diamond pickaxe with one use left to an iron pickaxe.
+- Opened the Litematica menu and all eleven printer settings pages.
+Large schematics, long bedrock runs, Servux and remote multiplayer were
+not covered. Bucket targeting and sea pickle correction were not field-tested.

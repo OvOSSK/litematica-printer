@@ -11,6 +11,8 @@ public class Implementation {
             AbstractFurnaceBlock.class,     // 熔炉/烟熏炉/高炉
             CraftingTableBlock.class,       // 工作台
             ChestBlock.class,               // 箱子
+            EnderChestBlock.class,          // 末影箱
+            DecoratedPotBlock.class,        // 饰纹陶罐
             LeverBlock.class,               // 拉杆
             ButtonBlock.class,              // 按钮
             DoorBlock.class,                // 门
@@ -23,8 +25,13 @@ public class Implementation {
             NoteBlock.class,                // 音符盒
             JukeboxBlock.class,             // 唱片机
             CakeBlock.class,                // 蛋糕
+            CandleCakeBlock.class,          // 插上蜡烛的蛋糕
             FenceGateBlock.class,           // 栅栏门
             BrewingStandBlock.class,        // 酿造台
+            AbstractCauldronBlock.class,    // 炼药锅
+            ComposterBlock.class,           // 堆肥桶
+            RespawnAnchorBlock.class,       // 重生锚
+            DaylightDetectorBlock.class,    // 阳光探测器
             DragonEggBlock.class,           // 龙蛋
             CommandBlock.class,             // 命令方块
             BeaconBlock.class,              // 信标

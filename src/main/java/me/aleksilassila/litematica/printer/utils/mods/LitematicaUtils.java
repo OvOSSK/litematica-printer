@@ -1,6 +1,7 @@
 package me.aleksilassila.litematica.printer.utils.mods;
 
 import fi.dy.masa.litematica.data.DataManager;
+import fi.dy.masa.litematica.materials.MaterialCache;
 import fi.dy.masa.litematica.schematic.placement.SchematicPlacement;
 import fi.dy.masa.litematica.schematic.placement.SchematicPlacementManager;
 import fi.dy.masa.litematica.schematic.placement.SubRegionPlacement;
@@ -9,11 +10,19 @@ import fi.dy.masa.litematica.selection.Box;
 import fi.dy.masa.litematica.selection.SelectionMode;
 import fi.dy.masa.litematica.util.EasyPlaceProtocol;
 import fi.dy.masa.litematica.util.PlacementHandler;
+import fi.dy.masa.litematica.util.RayTraceUtils;
+import fi.dy.masa.litematica.util.WorldUtils;
+import fi.dy.masa.litematica.world.SchematicWorldHandler;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
+import me.aleksilassila.litematica.printer.utils.minecraft.BlockStateUtils;
+import net.minecraft.client.Minecraft;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.SlabType;
 import net.minecraft.world.phys.Vec3;
 
 import java.util.ArrayList;
@@ -24,20 +33,64 @@ import java.util.function.Predicate;
 
 @SuppressWarnings("BooleanMethodIsAlwaysInverted")
 public class LitematicaUtils {
+    public static ItemStack schematicPickStack(Minecraft client) {
+        return schematicPickStack(client, true);
+    }
+
+    public static ItemStack schematicPickStack(Minecraft client, boolean closest) {
+        double range = fi.dy.masa.litematica.config.Configs.Generic.EASY_PLACE_VANILLA_REACH.getBooleanValue() ? 4.5D : 6.0D;
+        BlockPos pos = closest
+                ? RayTraceUtils.getSchematicWorldTraceIfClosest(client.level, client.player, range)
+                : RayTraceUtils.getFurthestSchematicWorldBlockBeforeVanilla(client.level, client.player, range, true);
+        if (pos == null) return ItemStack.EMPTY;
+        var schematic = SchematicWorldHandler.getSchematicWorld();
+        if (schematic == null) return ItemStack.EMPTY;
+        return MaterialCache.getInstance().getRequiredBuildItemForState(schematic.getBlockState(pos), schematic, pos);
+    }
+
     public static boolean isPositionWithinRange(BlockPos pos) {
         return DataManager.getRenderLayerRange().isPositionWithinRange(pos);
     }
 
+    /** Only V3 can override a hinge forced by neighbors. A manually selected V3 does not confirm server support. */
+    public static boolean canSetDoorHinge() {
+        if (!Configs.Print.EASY_PLACE_PROTOCOL.getBooleanValue()
+                || PlacementHandler.getEffectiveProtocolVersion() != EasyPlaceProtocol.V3) return false;
+        if (Minecraft.getInstance().getSingleplayerServer() != null) return singleplayerDecoderEnabled();
+        return net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking.getReceived().stream()
+                .anyMatch(id -> id.getNamespace().equals("servux"));
+    }
+
+    private static boolean singleplayerDecoderEnabled() {
+        return fi.dy.masa.litematica.config.Configs.Generic.EASY_PLACE_MODE.getBooleanValue()
+                && fi.dy.masa.litematica.config.Configs.Generic.EASY_PLACE_SP_HANDLING.getBooleanValue();
+    }
+
     @SuppressWarnings("deprecation")
     public static Vec3 usePrecisionPlacement(BlockPos pos, BlockState stateSchematic) {
-        if (Configs.Print.EASY_PLACE_PROTOCOL.getBooleanValue()) {
+        // A first bamboo placement yields a shoot, which has none of the stalk's properties.
+        if (Configs.Print.EASY_PLACE_PROTOCOL.getBooleanValue() && !BlockStateUtils.isBambooPlant(stateSchematic)) {
+            // Litematica's automatic singleplayer V3 route needs its integrated decoder enabled.
+            if (Minecraft.getInstance().getSingleplayerServer() != null
+                    && fi.dy.masa.litematica.config.Configs.Generic.EASY_PLACE_PROTOCOL.getOptionListValue() == EasyPlaceProtocol.AUTO
+                    && !singleplayerDecoderEnabled()) {
+                return null;
+            }
             EasyPlaceProtocol protocol = PlacementHandler.getEffectiveProtocolVersion();
             Vec3 hitPos = Vec3.atLowerCornerOf(pos);
             if (protocol == EasyPlaceProtocol.V3) {
-                return fi.dy.masa.litematica.util.WorldUtils.applyPlacementProtocolV3(pos, stateSchematic, hitPos);
+                // V3 编码保留 Y。原版在解码前先按点击高度判断是否合并侧面的同材上半砖。
+                if (stateSchematic.getBlock() instanceof SlabBlock && stateSchematic.getValue(SlabBlock.TYPE) == SlabType.TOP
+                        && !Configs.Print.PLACE_IN_AIR.getBooleanValue()) {
+                    hitPos = hitPos.add(0, 0.625, 0);
+                }
+                Vec3 encoded = fi.dy.masa.litematica.util.WorldUtils.applyPlacementProtocolV3(pos, stateSchematic, hitPos);
+                // 未编码任何属性时返回 null，避免用目标格角点覆盖支撑面的真实点击坐标。
+                return encoded == null || encoded.equals(hitPos) ? null : encoded;
             } else if (protocol == EasyPlaceProtocol.V2) {
                 // Carpet Accurate Block placements protocol support, plus slab support
-                return fi.dy.masa.litematica.util.WorldUtils.applyCarpetProtocolHitVec(pos, stateSchematic, hitPos);
+                Vec3 encoded = fi.dy.masa.litematica.util.WorldUtils.applyCarpetProtocolHitVec(pos, stateSchematic, hitPos);
+                return encoded == null || encoded.equals(hitPos) ? null : encoded;
             }
         }
         return null;
@@ -60,6 +113,15 @@ public class LitematicaUtils {
         return false;
     }
 
+    private static Box resolveSimpleSelectionBox(AreaSelection selection) {
+        Box selected = selection.getSelectedSubRegionBox();
+        if (selected != null) return selected;
+        Box named = selection.getSubRegionBox(DataManager.getSimpleArea().getName());
+        if (named != null) return named;
+        List<Box> boxes = selection.getAllSubRegionBoxes();
+        return boxes.isEmpty() ? null : boxes.get(0);
+    }
+
     public static boolean isWithinSelection1ModeRange(BlockPos pos) {
         AreaSelection selection = DataManager.getSelectionManager().getCurrentSelection();
         if (selection == null) return false;
@@ -72,8 +134,7 @@ public class LitematicaUtils {
             }
             return false;
         } else {
-            Box box = selection.getSubRegionBox(DataManager.getSimpleArea().getName());
-            return comparePos(box, pos);
+            return comparePos(resolveSimpleSelectionBox(selection), pos);
         }
     }
 
@@ -98,8 +159,7 @@ public class LitematicaUtils {
                 return false;
             };
         } else {
-            Box box = selection.getSubRegionBox(DataManager.getSimpleArea().getName());
-            Bounds bounds = Bounds.from(box);
+            Bounds bounds = Bounds.from(resolveSimpleSelectionBox(selection));
             return bounds == null ? pos -> false : bounds::contains;
         }
     }
@@ -128,8 +188,7 @@ public class LitematicaUtils {
                 }
             }
         } else {
-            Box box = selection.getSubRegionBox(DataManager.getSimpleArea().getName());
-            Bounds bounds = Bounds.from(box);
+            Bounds bounds = Bounds.from(resolveSimpleSelectionBox(selection));
             if (bounds != null) {
                 result.add(bounds.toPrinterBox());
             }

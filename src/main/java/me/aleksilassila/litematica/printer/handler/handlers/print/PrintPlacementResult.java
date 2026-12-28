@@ -22,6 +22,10 @@ public record PrintPlacementResult(
         return new PrintPlacementResult(false, skipIteration, TaskEvent.MATERIAL_UNAVAILABLE, -1);
     }
 
+    public static PrintPlacementResult withdrawalDeferred() {
+        return new PrintPlacementResult(false, false, TaskEvent.WITHDRAWAL_DEFERRED, -1);
+    }
+
     /** A world condition blocks this target; the caller retains a delayed local retry. */
     public static PrintPlacementResult worldBlocked() {
         return new PrintPlacementResult(false, false, TaskEvent.WORLD_BLOCKED, -1);
@@ -38,8 +42,10 @@ public record PrintPlacementResult(
         SUCCESS,
         QUEUED,
         DEFERRED,
+        HAND_SWITCHED,
         CANCELLED,
         MATERIAL_UNAVAILABLE,
+        WITHDRAWAL_DEFERRED,
         WORLD_BLOCKED,
         FAILURE
     }

@@ -1,7 +1,9 @@
 package me.aleksilassila.litematica.printer.handler.handlers.bedrock;
 
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.Set;
@@ -23,6 +25,7 @@ public class BedrockTarget implements BedrockTargetStatusResolver.Host, BedrockT
     private final ClientLevel level;
     private final BedrockMachineLayout layout;
     private final BlockPos bedrockPos;
+    private final Block originalBlock;
     private final BlockPos pistonPos;
     private final BlockPos headPos;
     private final BedrockTargetResidue residue;
@@ -61,6 +64,7 @@ public class BedrockTarget implements BedrockTargetStatusResolver.Host, BedrockT
     ) {
         this.bedrockPos = bedrockPos;
         this.level = level;
+        this.originalBlock = level.getBlockState(bedrockPos).getBlock();
         this.criticalExecutor = criticalExecutor;
         this.placer = placer;
         this.networkSync = networkSync;
@@ -83,6 +87,10 @@ public class BedrockTarget implements BedrockTargetStatusResolver.Host, BedrockT
 
     public BlockPos getBedrockPos() {
         return bedrockPos;
+    }
+
+    boolean stillContainsOriginalBlock(BlockState state) {
+        return state.is(this.originalBlock);
     }
 
     public BlockPos getPistonPos() {
@@ -192,7 +200,7 @@ public class BedrockTarget implements BedrockTargetStatusResolver.Host, BedrockT
     }
 
     public boolean isTorchPoweredBy(BlockPos torchPos) {
-        return torchPos != null && BedrockEnvironment.getTorchInfluencePositions(this.pistonPos).contains(torchPos);
+        return BedrockPlacementQuery.inTorchRange(this.pistonPos, torchPos);
     }
 
     public boolean canReusePowerReservation(BlockPos pos, net.minecraft.world.level.block.state.BlockState state) {
@@ -233,14 +241,17 @@ public class BedrockTarget implements BedrockTargetStatusResolver.Host, BedrockT
         // An in-flight reverse placement can replace this anchor after the bedrock is gone.
         this.footprint.recordTemporary(this.bedrockPos);
         if (this.networkSync != null) this.networkSync.beginAttempt(this.bedrockPos, this.getMachineFootprint());
-        BedrockDiagnostics.trace(this, "dispatched");
+        BedrockDiagnostics.trace(PrinterDebug.BEDROCK_START, this, "dispatched");
     }
 
     @Override
     public int postExecuteSyncTimeoutTicks() { return BedrockNetworkSync.DEFAULT_CONFIRMATION_TIMEOUT_TICKS; }
 
     @Override
-    public void recordNetworkTimeout() { if (this.networkSync != null) this.networkSync.recordTimeout(this.bedrockPos); }
+    public void recordNetworkTimeout() {
+        if (this.networkSync != null) this.networkSync.recordTimeout(this.bedrockPos);
+        BedrockDiagnostics.trace(PrinterDebug.BEDROCK_TIMEOUT, this, "confirmation_timeout");
+    }
 
     @Override
     public boolean canBuildInitialMachine() {
@@ -263,7 +274,7 @@ public class BedrockTarget implements BedrockTargetStatusResolver.Host, BedrockT
 
     @Override
     public void resetPostExecuteAttempt(Status recoveryStatus) {
-        BedrockDiagnostics.trace(this, "restart:" + recoveryStatus);
+        BedrockDiagnostics.trace(PrinterDebug.BEDROCK_RETRY, this, recoveryStatus);
         if (this.networkSync != null) {
             this.networkSync.recordRetry(this.bedrockPos);
         }

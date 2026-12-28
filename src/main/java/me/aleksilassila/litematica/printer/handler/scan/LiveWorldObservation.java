@@ -6,6 +6,7 @@ import me.aleksilassila.litematica.printer.utils.minecraft.BlockUtils;
 import net.minecraft.client.multiplayer.ClientLevel;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.LiquidBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.ChunkStatus;
@@ -51,7 +52,7 @@ final class LiveWorldObservation implements WorldObservationPort {
     @Override
     public boolean hasCandidatesInSection(ScanIntent intent, int sectionX, int sectionY,
                                           int sectionZ, boolean breakExtraBlocks) {
-        if (intent == ScanIntent.FLUID) {
+        if (intent == ScanIntent.FLUID || intent == ScanIntent.TRENCH) {
             var source = this.level.getChunkSource();
             // Headless or incomplete observations are unknown, never proof of an empty section.
             if (source == null) return true;
@@ -59,8 +60,10 @@ final class LiveWorldObservation implements WorldObservationPort {
             if (chunk == null) return false;
             var sections = chunk.getSections();
             int index = this.level.getSectionIndexFromSectionY(sectionY);
-            // The maintained fluid count includes both liquid blocks and waterlogged solids.
-            return index >= 0 && index < sections.length && sections[index] != null && sections[index].maybeHas(state -> !state.getFluidState().isEmpty());
+            if (index < 0 || index >= sections.length || sections[index] == null) return false;
+            var section = sections[index];
+            return section.maybeHas(state -> !state.getFluidState().isEmpty()) || intent == ScanIntent.TRENCH
+                    && section.maybeHas(state -> state.is(Blocks.BUDDING_AMETHYST));
         }
         if (intent != ScanIntent.PRINT || breakExtraBlocks || this.schematic == null) return true;
         var chunk = this.schematic.getChunk(sectionX, sectionZ);

@@ -3,6 +3,7 @@ package me.aleksilassila.litematica.printer;
 import fi.dy.masa.malilib.interfaces.IInitializationHandler;
 import me.aleksilassila.litematica.printer.gui.ConfigUi;
 import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.config.ProgressHudConfig;
 import me.aleksilassila.litematica.printer.enums.PrintModeType;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
 import me.aleksilassila.litematica.printer.handler.handlers.bedrock.BedrockController;
@@ -25,8 +26,12 @@ public class InitHandler implements IInitializationHandler {
     private void initConfigCallback() {
         Hotkeys.CLOSE_ALL_MODE.getKeybind().setCallback((action, keybind) -> {
             if (keybind.isKeybindHeld()) {
+                Core.PRINT.setBooleanValue(false);
                 Core.MINE.setBooleanValue(false);
+                Core.FILL.setBooleanValue(false);
                 Core.FLUID.setBooleanValue(false);
+                Core.COVER.setBooleanValue(false);
+                Hotkeys.BEDROCK.setBooleanValue(false);
                 Core.WORK_SWITCH.setBooleanValue(false);
                 Core.WORK_MODE_TYPE.setOptionListValue(PrintModeType.PRINTER);
                 MessageUtils.setOverlayMessage(I18n.CLOSE_ALL_MODE_NOTICE.getName());
@@ -36,6 +41,9 @@ public class InitHandler implements IInitializationHandler {
 
         // 工作开关
         Core.WORK_SWITCH.setValueChangeCallback(b -> {
+            if (PrinterDebug.ENABLED) PrinterDebug.log("work enabled={} mode={} trench={} quickBox={} ordered={}",
+                    b.getBooleanValue(), Core.WORK_MODE_TYPE.getOptionListValue(), Mine.MINE_TRENCH_MODE.getBooleanValue(),
+                    Placement.QUICK_SHULKER.getBooleanValue(), Placement.STORE_ORDERLY.getBooleanValue());
             if (!b.getBooleanValue()) {
                 RuntimeAccess.get().reset("work_switch_off");
             }
@@ -68,12 +76,7 @@ public class InitHandler implements IInitializationHandler {
         Core.LAG_CHECK.setValueChangeCallback(b -> ConfigUi.refresh());
         Core.RENDER_HUD.setValueChangeCallback(b -> ConfigUi.refresh());
         Core.MISSING_MATERIAL_HUD.setValueChangeCallback(b -> ConfigUi.refresh());
+        ProgressHudConfig.ENABLED.setValueChangeCallback(b -> ConfigUi.refresh());
         Break.BREAK_USE_DELAYED_DESTROY.setValueChangeCallback(b -> ConfigUi.refresh());
-        Special.REMOTE_TAKE.setValueChangeCallback(b -> {
-            ConfigUi.refresh();
-            if (!b.getBooleanValue()) {
-                RuntimeAccess.get().chestTrackerAdapter().reset();
-            }
-        });
     }
 }

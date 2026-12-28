@@ -1,5 +1,6 @@
 package me.aleksilassila.litematica.printer.utils.mods;
 
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import fi.dy.masa.malilib.config.IConfigOptionListEntry;
 import me.aleksilassila.litematica.printer.config.Configs;
 import me.aleksilassila.litematica.printer.enums.QuickShulkerModeType;
@@ -8,16 +9,15 @@ import me.aleksilassila.litematica.printer.Reference;
 import me.aleksilassila.litematica.printer.utils.minecraft.MessageUtils;
 import net.kyrptonaught.quickshulker.client.ClientUtil;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ClientPacketListener;
 import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.item.ItemStack;
 import me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerClicks;
 import me.aleksilassila.litematica.printer.integration.quickshulker.ShulkerCursorRecovery;
-import me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerDiagnostics;
 import me.aleksilassila.litematica.printer.integration.quickshulker.InventoryRecoveryFence;
 
 @SuppressWarnings({"DataFlowIssue", "SpellCheckingInspection"})
 public class ShulkerUtils {
-    static final Minecraft client = Minecraft.getInstance();
     private static boolean apiFailureLogged;
     private static final ShulkerCursorRecovery recovery = new ShulkerCursorRecovery();
     private static net.minecraft.world.inventory.AbstractContainerMenu recoveryMenu;
@@ -26,7 +26,8 @@ public class ShulkerUtils {
     private static InventoryRecoveryFence.Ticket recoveryFence;
 
     public static boolean openShulker(ItemStack stack, int shulkerBoxSlot) {
-        if (client.player == null || client.gameMode == null || recovery.active()
+        var client = Minecraft.getInstance();
+        if (client == null || client.player == null || client.gameMode == null || recovery.active()
                 || client.player.containerMenu != client.player.inventoryMenu
                 || !client.player.containerMenu.getCarried().isEmpty()) {
             return false;
@@ -62,10 +63,6 @@ public class ShulkerUtils {
 
     public static boolean isRecovering() { return recovery.active(); }
 
-    public static void onSlotUpdate(int containerId, int slot, ItemStack stack) {
-        recovery.observe(containerId, slot, stack);
-    }
-
     /** Keep the attempt alive after timeout: a delayed server pickup still needs returning. */
     public static void recoverFailedOpen() {
         if (recovery.active()) return;
@@ -87,7 +84,9 @@ public class ShulkerUtils {
 
     public static void tickRecovery() {
         if (!recovery.active()) return;
-        if (client == null || client.player == null || client.getConnection() != recoveryConnection
+        var client = Minecraft.getInstance();
+        var connection = client == null || client.player == null ? null : client.getConnection();
+        if (connection == null || connection != recoveryConnection
                 || client.player.inventoryMenu != recoveryMenu) { clearOpenAttempt(); return; }
         var menu = client.player.containerMenu;
         if (menu != recoveryMenu) {
@@ -100,23 +99,22 @@ public class ShulkerUtils {
         if (requestedMenu != menu || recoveryFence == null || recoveryFence.invalidated()) {
             requestedMenu = menu;
             QuickShulkerClicks.requestFullSync(menu);
-            requestRecoveryFence();
+            requestRecoveryFence(connection);
             return;
         }
         if (!recoveryFence.complete()) return;
         if (menu.getCarried().isEmpty()) {
-            QuickShulkerDiagnostics.log("cursor-recovered slot=" + recovery.slot());
+            if (PrinterDebug.INVENTORY_RECOVERY.sample()) PrinterDebug.log("box cursor recovered slot={}", recovery.slot());
             clearOpenAttempt();
         } else if (recovery.shouldReturn(menu.getCarried(), menu.slots.get(recovery.slot()).getItem())) {
-            QuickShulkerDiagnostics.log("cursor-recovery slot=" + recovery.slot());
+            if (PrinterDebug.INVENTORY_RECOVERY.sample()) PrinterDebug.log("box returning cursor slot={}", recovery.slot());
             recovery.markReturnSent();
             QuickShulkerClicks.sendWithFullSync(menu, recovery.slot(), 0, ClickType.PICKUP);
-            requestRecoveryFence();
+            requestRecoveryFence(connection);
         }
     }
 
-    private static void requestRecoveryFence() {
-        var connection = client.getConnection();
+    private static void requestRecoveryFence(ClientPacketListener connection) {
         recoveryFence = InventoryRecoveryFence.prepare(connection.getConnection());
         connection.send(recoveryFence.packet());
     }

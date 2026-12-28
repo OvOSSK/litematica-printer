@@ -9,6 +9,39 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.*;
 
 class OperationHighlightsTest {
+    @Test void snapshotsShareUnchangedHistoryButRespectNewDurationsAndReplacements() {
+        var clock = new AtomicLong();
+        var trace = new OperationHighlights(2, clock::get);
+        trace.record(BlockPos.ZERO, HighlightType.PLACE);
+        var first = trace.snapshot(100);
+        clock.set(10);
+        assertSame(first, trace.snapshot(100));
+        assertTrue(trace.snapshot(10).isEmpty());
+        trace.record(BlockPos.ZERO, HighlightType.PLACE);
+        var second = trace.snapshot(100);
+        trace.record(BlockPos.ZERO, HighlightType.BREAK);
+        assertEquals(HighlightType.PLACE, second.get(0).type());
+        assertEquals(HighlightType.BREAK, trace.snapshot(100).get(0).type());
+        trace.clear();
+        assertTrue(trace.snapshot(100).isEmpty());
+    }
+
+    @Test void clearingEitherLayerPreservesTheOtherAndMovingThePreviewLeavesNoTrail() {
+        var trace = new OperationHighlights(32, () -> 0L);
+        var first = new OperationHighlights.Preview(BlockPos.ZERO, true);
+        var second = new OperationHighlights.Preview(BlockPos.ZERO.above(), true);
+        trace.record(first.pos(), HighlightType.BREAK);
+        trace.setPreviews(java.util.List.of(first));
+        trace.setPreviews(java.util.List.of(second));
+        trace.clearHistory();
+        assertEquals(java.util.List.of(second), trace.previews());
+        assertTrue(trace.snapshot(500).isEmpty());
+        trace.record(second.pos(), HighlightType.BREAK);
+        trace.setPreviews(java.util.List.of());
+        assertTrue(trace.previews().isEmpty());
+        assertEquals(second.pos(), trace.snapshot(500).get(0).pos());
+    }
+
     @Test void previewSnapshotsAreBoundedImmutableAndResetWithTheWorldEpoch() {
         var trace = new OperationHighlights(4, () -> 0L);
         var mutable = new BlockPos.MutableBlockPos(1, 2, 3);

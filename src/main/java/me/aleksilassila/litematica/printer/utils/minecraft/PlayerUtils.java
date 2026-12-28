@@ -21,27 +21,19 @@ import net.minecraft.world.phys.Vec3;
 import java.util.Objects;
 import java.util.Optional;
 
-@SuppressWarnings("EnhancedSwitchMigration")
 public class PlayerUtils {
-    private static final Minecraft client = Minecraft.getInstance();
-
-    public static Optional<LocalPlayer> getPlayer() {
-        return Optional.ofNullable(client.player);
-    }
-
     public static Abilities getAbilities(LocalPlayer playerEntity) {
         return playerEntity.getAbilities();
     }
 
     public static double getPlayerBlockInteractionRange(double defaultRange) {
-        if (client.gameMode != null) {
-           return client.gameMode.getPickRange();
-        }
-        return defaultRange;
+        LocalPlayer player = Minecraft.getInstance().player;
+        return player != null ? net.minecraft.client.Minecraft.getInstance().gameMode.getPickRange() : defaultRange;
     }
 
     public static double getPlayerBlockInteractionRange() {
-        boolean creative = client.gameMode != null && client.gameMode.getPlayerMode().isCreative();
+        var gameMode = Minecraft.getInstance().gameMode;
+        boolean creative = gameMode != null && gameMode.getPlayerMode().isCreative();
         return getPlayerBlockInteractionRange(creative ? 5.0F : 4.5F);
     }
 
@@ -61,14 +53,14 @@ public class PlayerUtils {
 
     // 球面（欧几里得距离）
     public static boolean isWithinWorkInteractedEuclideanRange(BlockPos blockPos, double range) {
-        LocalPlayer player = client.player;
+        LocalPlayer player = Minecraft.getInstance().player;
         if (player == null || blockPos == null) return false;
         return player.getEyePosition().distanceToSqr(Vec3.atCenterOf(blockPos)) <= range * range;
     }
 
     // 八面体（曼哈顿距离）
     public static boolean isWithinWorkInteractedManhattanRange(BlockPos blockPos, double range) {
-        LocalPlayer player = client.player;
+        LocalPlayer player = Minecraft.getInstance().player;
         if (player == null || blockPos == null) return false;
         BlockPos center = player.blockPosition();
         int dx = Math.abs(blockPos.getX() - center.getX());
@@ -79,7 +71,7 @@ public class PlayerUtils {
 
     // 立方体（CUBE）：以玩家方块位置为中心
     public static boolean isWithinWorkInteractedCubeRange(BlockPos blockPos, double range) {
-        LocalPlayer player = client.player;
+        LocalPlayer player = Minecraft.getInstance().player;
         if (player == null || blockPos == null) return false;
         BlockPos center = player.blockPosition();
         int dx = Math.abs(blockPos.getX() - center.getX());
@@ -91,12 +83,26 @@ public class PlayerUtils {
 
     public static float getDestroyProgress(LocalPlayer player, BlockState state, ItemStack itemStack) {
         float hardness = state.getBlock().defaultDestroyTime();
-        if (hardness == -1.0F) {
-            return 0.0F;
-        } else {
-            int i = (!state.requiresCorrectToolForDrops() || itemStack.isCorrectToolForDrops(state)) ? 30 : 100;
-            return getBlockBreakingSpeed(player, state, itemStack) / hardness / (float) i;
-        }
+        // The default-hardness path also serves instant-break checks in the bedrock workflow.
+        return hardness == -1.0F ? 0.0F : miningSpeed(player).progressForHardness(state, itemStack, hardness);
+    }
+
+    /** Position-aware callers supply the live state's hardness, including custom blocks. */
+    public static float getDestroyProgress(LocalPlayer player, BlockState state, ItemStack stack, float hardness) {
+        return compareTools(player, state, hardness).progress(stack);
+    }
+
+    @FunctionalInterface
+    public interface ToolComparison {
+        float progress(ItemStack stack);
+    }
+
+    /** One synchronous comparison only. Re-sample after a hand change or a new dispatch. */
+    public static ToolComparison compareTools(LocalPlayer player, BlockState state, float hardness) {
+        if (hardness < 0.0F) return stack -> 0.0F;
+        if (hardness == 0.0F) return stack -> 1.0F;
+        var speed = miningSpeed(player);
+        return stack -> speed.progressForHardness(state, stack, hardness);
     }
 
     public static float getDestroyProgress(LocalPlayer player, BlockState state, boolean mainHand) {
@@ -112,9 +118,13 @@ public class PlayerUtils {
      *
      * @param blockState 要破坏的方块状态
      * @param itemStack  使用工具/物品破坏方块
-     * @return 当前物品破坏该方块所需的时间（单位为 tick）
+     * @return 应用附魔、状态效果及环境修正后的挖掘速度
      */
     public static float getBlockBreakingSpeed(LocalPlayer player, BlockState blockState, ItemStack itemStack) {
+        return miningSpeed(player).apply(toolSpeed(blockState, itemStack));
+    }
+
+    private static float toolSpeed(BlockState blockState, ItemStack itemStack) {
         float f = itemStack.getDestroySpeed(blockState);
         if (f > 1.0F) {
             int level = EnchantmentHelper.getItemEnchantmentLevel(Enchantments.BLOCK_EFFICIENCY, itemStack);
@@ -122,33 +132,41 @@ public class PlayerUtils {
                 f += (float)(level * level + 1);
             }
         }
-        if (MobEffectUtil.hasDigSpeed(player)) {
-            f *= 1.0F + (float) (MobEffectUtil.getDigSpeedAmplification(player) + 1) * 0.2F;
-        }
-        if (player.hasEffect(MobEffects.DIG_SLOWDOWN)) {
-            float g;
-            switch (Objects.requireNonNull(player.getEffect(MobEffects.DIG_SLOWDOWN)).getAmplifier()) {
-                case 0:
-                    g = 0.3F;
-                    break;
-                case 1:
-                    g = 0.09F;
-                    break;
-                case 2:
-                    g = 0.0027F;
-                    break;
-                default:
-                    g = 8.1E-4F;
-                    break;
-            }
-            f *= g;
-        }
-        if (player.isEyeInFluid(FluidTags.WATER) && !EnchantmentHelper.hasAquaAffinity(player)) {
-            f /= 5.0F;
-        }
-        if (!player.onGround()) {
-            f /= 5.0F;
-        }
         return f;
+    }
+
+    public static float miningFatigueMultiplier(int amplifier) {
+        return switch (amplifier) {
+            case 0 -> 0.3F;
+            case 1 -> 0.09F;
+            case 2 -> 0.0027F;
+            default -> 8.1E-4F;
+        };
+    }
+
+    private static MiningSpeed miningSpeed(LocalPlayer player) {
+        float haste = MobEffectUtil.hasDigSpeed(player)
+                ? 1.0F + (MobEffectUtil.getDigSpeedAmplification(player) + 1) * 0.2F : 1.0F;
+        float fatigue = 1.0F;
+        if (player.hasEffect(MobEffects.DIG_SLOWDOWN)) {
+            int amplifier = Objects.requireNonNull(player.getEffect(MobEffects.DIG_SLOWDOWN)).getAmplifier();
+            fatigue = miningFatigueMultiplier(amplifier);
+        }
+        float speed = 1.0F;
+        float submerged = player.isEyeInFluid(FluidTags.WATER) && !EnchantmentHelper.hasAquaAffinity(player) ? 0.2F : 1.0F;
+        return new MiningSpeed(haste, fatigue, speed, submerged, player.onGround());
+    }
+
+    private record MiningSpeed(float haste, float fatigue, float speed, float submerged, boolean onGround) {
+        private float apply(float base) {
+            // Keep the original float operation order at instant-break thresholds.
+            float result = base * haste * fatigue * speed * submerged;
+            return onGround ? result : result / 5.0F;
+        }
+
+        private float progressForHardness(BlockState state, ItemStack stack, float hardness) {
+            int divisor = (!state.requiresCorrectToolForDrops() || stack.isCorrectToolForDrops(state)) ? 30 : 100;
+            return apply(toolSpeed(state, stack)) / hardness / (float) divisor;
+        }
     }
 }

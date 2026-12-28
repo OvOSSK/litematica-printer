@@ -1,15 +1,22 @@
 package me.aleksilassila.litematica.printer.integration.inventory;
 
+import org.jetbrains.annotations.Nullable;
+
 /** Capability boundary implemented by inventory integrations. */
 public interface InventoryProvider {
     String id();
 
-    /** A third-party automatic pick may use only its own transport, never other sources. */
+    /** May observe an existing delivery or withdraw from a carried box, without starting a remote request. */
+    default boolean supportsCarriedBoxFallback() { return false; }
+
     default boolean supports(MaterialRequest request) {
-        return request.source() != MaterialRequest.Source.TAKE_IT_OUT_PICK;
+        return !request.hasCustomComponents();
     }
 
     MaterialReservation request(MaterialRequest request);
+
+    /** An initial pick may already have checked the player's loose stacks in this call. */
+    default MaterialReservation request(MaterialRequest request, boolean inventoryChecked) { return request(request); }
 
     /** Polls a request previously accepted by this provider without issuing it again. */
     default MaterialReservation status(MaterialRequest request) {
@@ -26,6 +33,12 @@ public interface InventoryProvider {
         return false;
     }
 
+    /** A cancelled request whose server delivery may still arrive. Holds no inventory resources. */
+    default @Nullable MaterialRequest unsettledDelivery() { return null; }
+
+    /** Binds a print target before sending. True when this first binding may continue printing while queued. */
+    default boolean guardUnopenedPrint(MaterialRequest request, java.util.function.BooleanSupplier stillReachable) { return false; }
+
     /** Whether a pending request must pause the whole printer while it owns resources. */
     default boolean blocksPrinterWhilePending() {
         return true;
@@ -33,6 +46,9 @@ public interface InventoryProvider {
 
     default void tick() {
     }
+
+    /** Cancel production within the same session. An issued server request may still deliver. */
+    default void cancelWork() { reset(); }
 
     default void reset() {
     }

@@ -17,23 +17,36 @@ final class OrderedStorageStacks {
     }
 
     static int findBestShulkerMenuSlot(LocalPlayer player, OrderedStorageEntry entry) {
+        return findBestShulkerMenuSlot(player, entry, null);
+    }
+
+    static int findBestShulkerMenuSlot(LocalPlayer player, OrderedStorageEntry entry, QuickShulkerContainerSession session) {
         ItemStack returningStack = player.getInventory().getItem(entry.playerInventorySlot);
         int bestSlot = -1;
         int bestScore = Integer.MAX_VALUE;
         for (int menuSlot = 0; menuSlot < player.inventoryMenu.slots.size(); menuSlot++) {
             Slot slot = player.inventoryMenu.slots.get(menuSlot);
             ItemStack shulkerStack = slot.getItem();
-            if (!(slot.container instanceof Inventory) || !isShulkerBox(shulkerStack)
-                    || entry.attemptedShulkerMenuSlots.contains(menuSlot)) {
+            if (slot.container != player.getInventory() || slot.getContainerSlot() == entry.playerInventorySlot
+                    || !isShulkerBox(shulkerStack)
+                    || entry.attemptedShulkerMenuSlots.contains(menuSlot)
+                    || session != null && session.pendingWrite(player, menuSlot) != null) {
                 continue;
             }
-            List<ItemStack> storedItems = readStoredItems(shulkerStack);
+            List<ItemStack> storedItems = snapshotShulker(shulkerStack);
+            boolean hasCapacity = storedShulkerHasCapacity(storedItems, returningStack);
+            if (entry.origin != null && menuSlot == entry.origin.inventoryMenuSlot
+                    && entry.origin.matchesBox(shulkerStack) && entry.origin.matchesContents(storedItems)
+                    && (hasCapacity || !entry.displaced.isEmpty() && entry.sourceContainerSlot < storedItems.size()
+                    && ItemStack.matches(storedItems.get(entry.sourceContainerSlot), entry.displaced))) return menuSlot;
+            // A missing inventory component leaves capacity unknown until the server opens the box.
+            if (!storedItems.isEmpty() && !hasCapacity) continue;
             int score = ShulkerSelectionPolicy.score(
                     menuSlot == entry.shulkerInventoryMenuSlot,
                     entry.shulkerStack.isEmpty() || shulkerStack.getItem().equals(entry.shulkerStack.getItem()),
                     storedShulkerMatchesSnapshot(storedItems, entry),
                     storedOriginalSlotFits(storedItems, entry, returningStack),
-                    storedShulkerHasCapacity(storedItems, returningStack)
+                    hasCapacity
             );
             if (score < bestScore) {
                 bestScore = score;
@@ -78,6 +91,27 @@ final class OrderedStorageStacks {
         return -1;
     }
 
+    static boolean canFit(AbstractContainerMenu menu, List<Integer> destinations, ItemStack stack) {
+        int remaining = stack.getCount();
+        for (int slot : destinations) {
+            remaining -= availableCapacity(menu.getSlot(slot), stack);
+            if (remaining <= 0) return true;
+        }
+        return false;
+    }
+
+    static boolean canExchangeDisplaced(LocalPlayer player, AbstractContainerMenu menu, Slot source, OrderedStorageEntry entry) {
+        if (entry.displaced.isEmpty()) return false;
+        Slot original = menu.getSlot(entry.sourceContainerSlot);
+        ItemStack returning = source.getItem();
+        return !returning.isEmpty() && !ItemStack.isSameItemSameTags(returning, entry.displaced)
+                && ItemStack.matches(original.getItem(), entry.displaced)
+                && original.mayPickup(player) && original.mayPlace(returning)
+                && source.mayPickup(player) && source.mayPlace(entry.displaced)
+                && original.getMaxStackSize(returning) >= returning.getCount()
+                && source.getMaxStackSize(entry.displaced) >= entry.displaced.getCount();
+    }
+
     static int availableCapacity(Slot slot, ItemStack returningStack) {
         if (slot.container instanceof Inventory || !slot.mayPlace(returningStack)) {
             return 0;
@@ -86,25 +120,18 @@ final class OrderedStorageStacks {
     }
 
     static boolean matches(ItemStack expected, ItemStack actual) {
-        if (expected == null || actual == null || expected.isEmpty() || actual.isEmpty()) {
-            return false;
-        }
-        ItemStack normalizedExpected = expected.copy();
-        ItemStack normalizedActual = actual.copy();
-        normalizedExpected.setCount(1);
-        normalizedActual.setCount(1);
-        return InventoryUtils.areStacksEqual(normalizedExpected, normalizedActual);
+        return expected != null && actual != null && !expected.isEmpty() && !actual.isEmpty()
+                && ItemStack.isSameItemSameTags(expected, actual);
     }
 
     static List<ItemStack> snapshotShulker(ItemStack shulkerStack) {
-        List<ItemStack> snapshot = new ArrayList<>();
-        if (shulkerStack == null || shulkerStack.isEmpty()) {
-            return snapshot;
+        if (shulkerStack == null || shulkerStack.isEmpty()) return List.of();
+        try {
+            // MaLiLib preserves slot indices and copies each stack into the returned list.
+            return InventoryUtils.getStoredItems(shulkerStack, 27);
+        } catch (Exception ignored) {
+            return List.of();
         }
-        for (ItemStack stored : readStoredItems(shulkerStack)) {
-            snapshot.add(stored.copy());
-        }
-        return snapshot;
     }
 
     private static boolean storedShulkerMatchesSnapshot(
@@ -116,13 +143,7 @@ final class OrderedStorageStacks {
         }
         for (int slot = 0; slot < storedItems.size(); slot++) {
             if (slot == entry.sourceContainerSlot) continue;
-            ItemStack expected = entry.shulkerSnapshot.get(slot);
-            ItemStack actual = storedItems.get(slot);
-            if (expected.isEmpty() != actual.isEmpty()
-                    || !expected.isEmpty()
-                    && (expected.getCount() != actual.getCount() || !matches(expected, actual))) {
-                return false;
-            }
+            if (!ItemStack.matches(entry.shulkerSnapshot.get(slot), storedItems.get(slot))) return false;
         }
         return true;
     }
@@ -145,14 +166,6 @@ final class OrderedStorageStacks {
             if (capacity >= returningStack.getCount()) return true;
         }
         return false;
-    }
-
-    private static List<ItemStack> readStoredItems(ItemStack shulkerStack) {
-        try {
-            return InventoryUtils.getStoredItems(shulkerStack, -1);
-        } catch (Exception ignored) {
-            return List.of();
-        }
     }
 
     private static void addRestoreDestination(

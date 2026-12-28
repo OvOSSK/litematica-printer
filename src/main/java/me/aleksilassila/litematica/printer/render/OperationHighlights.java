@@ -16,6 +16,7 @@ public final class OperationHighlights implements RuntimeComponent {
     private final int capacity;
     private final LongSupplier clock;
     private final Map<BlockPos, Entry> history = new LinkedHashMap<>();
+    private List<Entry> historySnapshot = List.of();
     private List<Preview> previews = List.of();
 
     public OperationHighlights() {
@@ -32,6 +33,7 @@ public final class OperationHighlights implements RuntimeComponent {
         BlockPos immutable = pos.immutable();
         this.history.remove(immutable);
         this.history.put(immutable, new Entry(immutable, type, this.clock.getAsLong()));
+        this.historySnapshot = null;
         while (this.history.size() > this.capacity) this.history.remove(this.history.keySet().iterator().next());
     }
 
@@ -46,19 +48,30 @@ public final class OperationHighlights implements RuntimeComponent {
 
     public synchronized List<Entry> snapshot(long durationMillis) {
         long now = this.clock.getAsLong();
+        // Records are in timestamp order. Fade and camera distance still change every frame.
+        if (this.historySnapshot != null && (this.historySnapshot.isEmpty()
+                || durationMillis > 0 && now - this.historySnapshot.get(0).time() < durationMillis)) {
+            return this.historySnapshot;
+        }
         this.history.values().removeIf(entry -> durationMillis <= 0 || now - entry.time() >= durationMillis);
-        return List.copyOf(this.history.values());
+        this.historySnapshot = List.copyOf(this.history.values());
+        return this.historySnapshot;
     }
 
     public synchronized void setPreviews(List<Preview> next) {
-        this.previews = next.stream().limit(8)
+        this.previews = next.isEmpty() ? List.of() : next.stream().limit(8)
                 .map(preview -> new Preview(preview.pos().immutable(), preview.knownTarget())).toList();
     }
 
     public synchronized List<Preview> previews() { return this.previews; }
 
-    public synchronized void clear() {
+    public synchronized void clearHistory() {
         this.history.clear();
+        this.historySnapshot = List.of();
+    }
+
+    public synchronized void clear() {
+        this.clearHistory();
         this.previews = List.of();
     }
 
@@ -66,4 +79,5 @@ public final class OperationHighlights implements RuntimeComponent {
 
     public record Entry(BlockPos pos, HighlightType type, long time) { }
     public record Preview(BlockPos pos, boolean knownTarget) { }
+
 }

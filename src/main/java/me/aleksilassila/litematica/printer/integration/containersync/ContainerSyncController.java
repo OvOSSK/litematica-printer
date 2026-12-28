@@ -1,6 +1,6 @@
 package me.aleksilassila.litematica.printer.integration.containersync;
 
-import me.aleksilassila.litematica.printer.config.Configs;
+import me.aleksilassila.litematica.printer.PrinterDebug;
 import me.aleksilassila.litematica.printer.core.action.ResourceLease;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeComponent;
 import me.aleksilassila.litematica.printer.core.runtime.RuntimeEvent;
@@ -8,15 +8,17 @@ import me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulker
 import me.aleksilassila.litematica.printer.integration.quickshulker.HighlightBlockRenderer;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import me.aleksilassila.litematica.printer.printer.PrinterBox;
-import me.aleksilassila.litematica.printer.mixin.printer.litematica.InventoryUtilsAccessor;
 import me.aleksilassila.litematica.printer.utils.minecraft.MessageUtils;
 import me.aleksilassila.litematica.printer.utils.minecraft.PlayerUtils;
+import me.aleksilassila.litematica.printer.utils.minecraft.InventorySyncPackets;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
+import net.minecraft.client.gui.screens.inventory.InventoryScreen;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Direction;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.inventory.AbstractContainerMenu;
-import net.minecraft.world.inventory.ClickType;
 import net.minecraft.world.inventory.MenuType;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.block.*;
@@ -30,29 +32,32 @@ public final class ContainerSyncController implements RuntimeComponent {
     private static final String OWNER = "container_sync";
     private static final EnumSet<ResourceLease> RESOURCES = EnumSet.of(ResourceLease.INVENTORY,
             ResourceLease.CONTAINER, ResourceLease.MAIN_HAND, ResourceLease.INTERACTION);
-    private enum Phase { IDLE, SCANNING, READY, OPENING, CONTENT, TRANSFER, RESYNC, PAUSED }
+    enum Phase { IDLE, SCANNING, READY, OPENING, CONTENT, TRANSFER, RESYNC, PAUSED }
     private final PrinterRuntime runtime;
-    private final Minecraft client;
-    private Phase phase = Phase.IDLE;
+    final Minecraft client;
+    Phase phase = Phase.IDLE;
     private Object level, connection;
-    private Block block;
+    Block block;
     private BlockPos reference, target;
-    private int size, candidate = -1;
-    private int sentRevision;
-    private int openingInventoryRevision;
-    private boolean cancelling, closing;
-    private long requestedAt;
-    private AbstractContainerMenu menu;
-    private AbstractContainerMenu resyncMenu;
-    private int resyncRevision;
-    private boolean resyncRequested, resyncNeedsAttention;
-    private ContainerSyncTransfer transfer;
-    private ContainerSyncLayout layout;
-    private int slotStatesSeen, openingContentRevision;
-    private List<ItemStack> openingContents;
-    private ItemStack openingCursor;
-    private List<ItemStack> template;
-    private final LinkedHashSet<BlockPos> remaining = new LinkedHashSet<>();
+    int size, candidate = -1;
+    int sentRevision;
+    int openingInventoryRevision;
+    boolean cancelling, closing;
+    long requestedAt;
+    AbstractContainerMenu menu;
+    AbstractContainerScreen<?> hiddenScreen;
+    AbstractContainerMenu resyncMenu;
+    int resyncRevision;
+    InventorySyncPackets.SyncFence resyncFence;
+    ItemStack resyncCursor;
+    boolean resyncNeedsAttention;
+    ContainerSyncTransfer transfer;
+    ContainerSyncLayout layout;
+    int slotStatesSeen, openingContentRevision;
+    List<ItemStack> openingContents;
+    ItemStack openingCursor;
+    List<ItemStack> template;
+    final LinkedHashSet<BlockPos> remaining = new LinkedHashSet<>();
     private Set<BlockPos> highlights;
     private Iterator<PrinterBox> boxes;
     private List<PrinterBox> selection;
@@ -61,9 +66,11 @@ public final class ContainerSyncController implements RuntimeComponent {
 
     public ContainerSyncController(PrinterRuntime runtime) { this.runtime = runtime; this.client = runtime.client(); }
 
+    public boolean isActive() { return phase != Phase.IDLE && phase != Phase.PAUSED; }
+
     public void toggle() {
+        if (handoffStalledMenu()) return;
         if (phase == Phase.PAUSED) {
-            if (!Configs.Core.WORK_SWITCH.getBooleanValue()) { message("enable"); return; }
             cancelling = false;
             if (scanPaused) {
                 remaining.clear(); boxes = selection.iterator(); positions = Collections.emptyIterator();
@@ -72,7 +79,6 @@ public final class ContainerSyncController implements RuntimeComponent {
             message("resuming"); return;
         }
         if (phase != Phase.IDLE) { cancel(); return; }
-        if (!Configs.Core.WORK_SWITCH.getBooleanValue()) { message("enable"); return; }
         if (client.player == null || client.level == null || client.gameMode == null
                 || client.player.containerMenu != client.player.inventoryMenu
                 || !client.player.containerMenu.getCarried().isEmpty()
@@ -101,7 +107,6 @@ public final class ContainerSyncController implements RuntimeComponent {
     public void tick() {
         if (phase == Phase.IDLE) return;
         if (client.level != level || client.getConnection() != connection || client.player == null) { discard(); return; }
-        if (!Configs.Core.WORK_SWITCH.getBooleanValue() && phase != Phase.PAUSED) cancel();
         if (phase == Phase.SCANNING) { scan(); return; }
         if (phase == Phase.PAUSED || phase == Phase.IDLE) return;
         if (phase == Phase.TRANSFER && client.player.containerMenu != menu) {
@@ -113,24 +118,41 @@ public final class ContainerSyncController implements RuntimeComponent {
         if (phase == Phase.RESYNC) {
             if (!acquire()) return;
             var current = client.player.containerMenu;
-            if (resyncMenu != current || !resyncRequested) {
+            if (resyncMenu != current || resyncFence == null) {
+                var listener = client.getConnection();
+                if (listener == null || listener.getConnection() == null) return;
                 resyncMenu = current; resyncRevision = current.getStateId();
-                resyncRequested = true; resyncNeedsAttention = false;
-                me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerDiagnostics.log(
-                        "container-sync closed-menu resync menu=" + current.containerId);
-                // Ordered after all previously sent clicks. One no-op, with no local prediction.
+                resyncCursor = null; resyncNeedsAttention = false;
+                requestedAt = now();
+                if (PrinterDebug.CONTAINER_PAUSED.sample()) PrinterDebug.log("container resync menu={}", current.containerId);
+                // A previous click can also request a full snapshot for this menu. The marker
+                // orders our read after all old clicks, including manual cursor recovery.
                 QuickShulkerClicks.requestFullSync(current);
+                resyncFence = InventorySyncPackets.prepareFence(listener.getConnection());
+                listener.send(resyncFence.packet());
+            } else if (resyncCursor != null && resyncFence.complete()) {
+                if (!ItemStack.matches(resyncCursor, current.getCarried())) {
+                    // A newer cursor delta superseded the full snapshot. Read this new state once.
+                    resyncFence = null; resyncNeedsAttention = false;
+                } else if (resyncCursor.isEmpty()) {
+                    pause("changed"); return;
+                } else {
+                    resyncNeedsAttention = true;
+                }
             }
-            message(resyncNeedsAttention ? "cursor" : "waiting");
+            if (resyncNeedsAttention) showRecoveryScreen();
+            if (resyncNeedsAttention) message("cursor");
+            else message(stalledMenu() ? "take_over" : "waiting");
             return;
         }
         if (phase == Phase.TRANSFER) {
             transfer.tick(now(), !cancelling);
-            if (transfer.needsAttention()) message("cursor");
-            else if (transfer.waitingForServer()) message("waiting");
+            if (transfer.needsAttention()) { showRecoveryScreen(); message("cursor"); }
+            else if (transfer.waitingForServer()) message("take_over");
             if (transfer.finished()) {
                 boolean complete = transfer.completed();
                 String problem = transfer.problem();
+                if (PrinterDebug.CONTAINER_DONE.sample()) PrinterDebug.log("container transfer target={} complete={} problem={}", target, complete, problem);
                 transfer = null;
                 if (problem != null) { pause("changed"); return; }
                 closeOwned();
@@ -151,13 +173,13 @@ public final class ContainerSyncController implements RuntimeComponent {
                 return;
             }
             // Time alone cannot prove that a queued open was rejected. Keep ownership until its barrier reply.
-            if (now() - requestedAt > 10000) message("waiting");
+            if (now() - requestedAt > 10000) message(stalledMenu() ? "take_over" : "waiting");
             return;
         }
         if (cancelling) { discard(); return; }
         if (template != null && remaining.isEmpty()) { discard(); message("complete"); return; }
         if (!acquire()) return;
-        if (client.player.containerMenu != client.player.inventoryMenu
+        if (currentScreen() != null || client.player.containerMenu != client.player.inventoryMenu
                 || !client.player.containerMenu.getCarried().isEmpty()
                 || runtime.inventorySwitchGuard().isWaiting()) return;
         // A blocked chest must not fall through to placing the held block beside it.
@@ -169,7 +191,7 @@ public final class ContainerSyncController implements RuntimeComponent {
         if (!acquire()) return;
         candidate = -1; menu = null; phase = Phase.OPENING; requestedAt = now();
         openingInventoryRevision = client.player.inventoryMenu.getStateId();
-        me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerDiagnostics.log("container-sync open target=" + target);
+        if (PrinterDebug.CONTAINER_OPEN.sample()) PrinterDebug.log("container open target={}", target);
         client.gameMode.useItemOn(client.player, InteractionHand.MAIN_HAND,
                 new BlockHitResult(Vec3.atCenterOf(target), Direction.UP, target, false));
         // Ordered behind the open: rejection leaves menu 0 active and returns a full snapshot;
@@ -217,123 +239,56 @@ public final class ContainerSyncController implements RuntimeComponent {
     }
 
     public void opened(int id, MenuType<?> type) {
-        if (phase != Phase.OPENING || !sameWorld()) return;
-        layout = ContainerSyncLayout.of(block, size);
-        if (layout == null || layout.size != size || type != layout.type) { pause("changed"); return; }
-        slotStatesSeen = 0; openingContents = null; openingCursor = null;
-        candidate = id; phase = Phase.CONTENT;
-        me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerDiagnostics.log("container-sync opened menu=" + id);
+        ContainerSyncMenu.opened(this, id, type);
+    }
+
+    /** Vanilla has already installed the menu when it asks to show its screen. */
+    public boolean suppressScreen(Screen screen) {
+        return ContainerSyncMenu.suppressScreen(this, screen);
+    }
+
+    Screen currentScreen() {
+        return client.screen;
+    }
+
+    void showRecoveryScreen() {
+        if (hiddenScreen == null || currentScreen() != null) return;
+        var current = client.player.containerMenu;
+        Screen screen = hiddenScreen;
+        if (current != hiddenScreen.getMenu()) {
+            if (current != client.player.inventoryMenu) return;
+            screen = new InventoryScreen(client.player);
+        }
+        hiddenScreen = null;
+        client.setScreen(screen);
+    }
+
+    boolean stalledMenu() {
+        return ContainerSyncMenu.stalledMenu(this);
+    }
+
+    /** A server that withholds confirmations must still let the player take back its live menu. */
+    private boolean handoffStalledMenu() {
+        return ContainerSyncMenu.handoffStalledMenu(this);
     }
 
     public void content(int id, int revision, List<ItemStack> items, ItemStack carried) {
-        if (!sameWorld() || client.player == null) return;
-        if (phase == Phase.RESYNC) {
-            if (!resyncRequested || resyncMenu != client.player.containerMenu || resyncMenu.containerId != id
-                    || items.size() != resyncMenu.slots.size()
-                    || !ContainerSyncTransfer.newerRevision(revision, resyncRevision)) return;
-            if (!carried.isEmpty()) {
-                // A plugin may retain a cursor after closing. Only the user can decide where it belongs.
-                resyncNeedsAttention = true;
-                return;
-            }
-            // Never close a replacement/manual menu, nor continue the old material plan.
-            pause("changed");
-            return;
-        }
-        if (phase == Phase.OPENING && id == 0 && ContainerSyncTransfer.newerRevision(revision, openingInventoryRevision)) {
-            if (cancelling) { discard(); message("cancelled"); }
-            else pause("open_timeout");
-            return;
-        }
-        if (phase == Phase.TRANSFER && client.player.containerMenu == menu && menu.containerId == id) {
-            var editable = layout.contents(items);
-            if (editable != null && ContainerSyncTransfer.newerRevision(revision, sentRevision)) transfer.observe(menu, editable, carried);
-            return;
-        }
-        if (phase != Phase.CONTENT || candidate != id || client.player.containerMenu.containerId != id) return;
-        menu = client.player.containerMenu;
-        var editable = layout.contents(items);
-        if (editable == null || menu.slots.size() != items.size() || !carried.isEmpty()) {
-            pause("changed"); return;
-        }
-        // Explicit slot ownership prevents modded menus from masquerading as ordinary storage.
-        if (!layout.acceptsSlots(menu, client.player.getInventory())) { pause("unsupported"); return; }
-        if (cancelling) { closeOwned(); discard(); message("cancelled"); return; }
-        // Initial slot data follows the content packet; an all-enabled client default is not confirmation.
-        if (layout.crafter && slotStatesSeen != 511) {
-            openingContents = ContainerSyncPlan.copy(items); openingCursor = carried.copy();
-            openingContentRevision = revision;
-            return;
-        }
-        openingContents = null; openingCursor = null;
-        if (template == null) {
-            template = ContainerSyncPlan.copy(editable.subList(0, size));
-            closeOwned(); phase = Phase.READY; return;
-        }
-        int disabledSlots = layout.disabledSlots(menu);
-        for (int slot = 0; slot < size; slot++) {
-            if ((disabledSlots & (1 << slot)) != 0 && !template.get(slot).isEmpty()) { pause("disabled_slot"); return; }
-        }
-        var rules = new ContainerSyncPlan.Rules() {
-            public boolean movable(int slot) {
-                if (!menu.getSlot(slot).mayPickup(client.player)) return false;
-                if (slot < size) return true;
-                int inventorySlot = menu.getSlot(slot).getContainerSlot();
-                if (inventorySlot == me.aleksilassila.litematica.printer.utils.InventoryUtils.getSelectedSlot(client.player.getInventory())) return false;
-                // Honour Litematica's protected hotbar; main inventory is the material pool.
-                return inventorySlot >= 9 && inventorySlot < 36
-                        || inventorySlot >= 0 && inventorySlot < 9
-                        && InventoryUtilsAccessor.getPICK_BLOCKABLE_SLOTS().contains(inventorySlot)
-                        && InventoryUtilsAccessor.canPickToSlot(client.player.getInventory(), inventorySlot);
-            }
-            public int capacity(int slot, ItemStack stack) {
-                var targetSlot = menu.getSlot(slot);
-                return targetSlot.mayPlace(stack) ? targetSlot.getMaxStackSize(stack) : 0;
-            }
-        };
-        var plan = ContainerSyncPlan.create(template, editable, rules);
-        if (plan.problem() != null) {
-            pause(plan.problem() == ContainerSyncPlan.Problem.MISSING_ITEMS ? "missing"
-                    : plan.problem() == ContainerSyncPlan.Problem.NO_SPACE ? "space" : "unsupported");
-            return;
-        }
-        final AbstractContainerMenu owned = menu;
-        final ContainerSyncLayout ownedLayout = layout;
-        transfer = new ContainerSyncTransfer(new ContainerSyncTransfer.Port() {
-            public Object context() { return sameWorld() && client.player != null && client.player.containerMenu == owned ? owned : null; }
-            public boolean acquire() { return ContainerSyncController.this.acquire(); }
-            // The batch owns the lease across menu changes; pause/discard releases it.
-            public void release() { }
-            public void click(int slot, int button) {
-                sentRevision = owned.getStateId();
-                QuickShulkerClicks.sendWithFullSync(owned, slot, button, ClickType.PICKUP);
-            }
-            public void refresh() { sentRevision = owned.getStateId(); QuickShulkerClicks.requestFullSync(owned); }
-            public boolean unchanged(List<ItemStack> expected, ItemStack cursor) {
-                return ownedLayout.disabledSlots(owned) == disabledSlots
-                        && ContainerSyncPlan.matches(expected, ownedLayout.contents(owned.slots.stream().map(slot -> slot.getItem()).toList()))
-                        && ItemStack.matches(cursor, owned.getCarried());
-            }
-        }, plan);
-        phase = Phase.TRANSFER;
-        message("progress", remaining.size());
+        ContainerSyncMenu.content(this, id, revision, items, carried);
     }
 
     /** Called after vanilla applies server container data, including while WORK is disabled. */
     public void data(int id, int slot) {
-        if (phase != Phase.CONTENT || !sameWorld() || layout == null || !layout.crafter
-                || client.player == null || candidate != id || client.player.containerMenu.containerId != id
-                || slot < 0 || slot >= 9) return;
-        slotStatesSeen |= 1 << slot;
-        if (slotStatesSeen != 511 || openingContents == null) return;
-        var items = openingContents;
-        var carried = openingCursor;
-        if (!ContainerSyncPlan.matches(layout.contents(items), layout.contents(menu.slots.stream().map(s -> s.getItem()).toList()))
-                || !ItemStack.matches(carried, menu.getCarried())) { pause("changed"); return; }
-        content(id, openingContentRevision, items, carried);
+        ContainerSyncMenu.data(this, id, slot);
     }
 
     /** Manual clicks/close request cancellation; an in-flight cursor must be settled first. */
+    public boolean guardManualUse() {
+        if (!isActive() || !sameWorld()) return false;
+        // A second use can open an indistinguishable same-type menu while ours is in flight.
+        cancel();
+        return phase != Phase.IDLE;
+    }
+
     public boolean guardManualInput() {
         return guardManualInput(true);
     }
@@ -347,13 +302,13 @@ public final class ContainerSyncController implements RuntimeComponent {
         if (closing || !sameWorld() || client.player == null) return false;
         if (phase == Phase.RESYNC) {
             cancel();
-            if (!resyncNeedsAttention || resyncMenu != client.player.containerMenu || !resyncRequested) return true;
+            if (!resyncNeedsAttention || resyncMenu != client.player.containerMenu || resyncFence == null) return true;
             // Let one manual recovery click through, then request its full confirmation on the next tick.
-            if (consumeRecovery) { resyncRequested = false; resyncNeedsAttention = false; }
+            if (consumeRecovery) { resyncFence = null; resyncNeedsAttention = false; }
             return false;
         }
         if (phase == Phase.TRANSFER && client.player.containerMenu == menu && !transfer.finished()) {
-            cancel(); return !transfer.needsAttention();
+            cancel(); return transfer.blockManualClick(consumeRecovery);
         }
         if (phase == Phase.CONTENT) {
             // Keep the opened menu alive until its first snapshot can finish cancellation.
@@ -373,39 +328,46 @@ public final class ContainerSyncController implements RuntimeComponent {
         return guardManualInput();
     }
 
-    private boolean acquire() { return runtime.actionBroker().tryAcquire(OWNER, RESOURCES, 0); }
-    private boolean sameWorld() { return client.level == level && client.getConnection() == connection; }
-    private static long now() { return System.nanoTime() / 1_000_000L; }
+    boolean acquire() { return runtime.actionBroker().tryAcquire(OWNER, RESOURCES, 0); }
+    boolean sameWorld() { return client.level == level && client.getConnection() == connection; }
+    static long now() { return System.nanoTime() / 1_000_000L; }
 
-    private void cancel() {
+    void cancel() {
         cancelling = true;
         if (transfer != null) transfer.cancel();
         if (phase == Phase.READY || phase == Phase.SCANNING || phase == Phase.PAUSED) { discard(); message("cancelled"); }
     }
 
-    private void closeOwned() {
+    void closeOwned() {
         if (sameWorld() && menu != null && client.player != null && client.player.containerMenu == menu && menu.getCarried().isEmpty()) {
             closing = true;
             try { client.player.closeContainer(); } finally { closing = false; }
         }
         menu = null; candidate = -1;
+        hiddenScreen = null;
         openingContents = null; openingCursor = null; slotStatesSeen = 0;
     }
 
-    private void pause(String reason) {
-        me.aleksilassila.litematica.printer.integration.quickshulker.QuickShulkerDiagnostics.log(
-                "container-sync paused reason=" + reason + " target=" + target);
+    void pause(String reason) {
+        if (PrinterDebug.CONTAINER_PAUSED.sample()) PrinterDebug.log("container paused reason={} target={}", reason, target);
+        if (hiddenScreen != null && menu == hiddenScreen.getMenu() && client.player.containerMenu == menu
+                && !menu.getCarried().isEmpty()) {
+            // Keep ownership until the server confirms where the unexpected cursor ended up.
+            resyncFence = null;
+            phase = Phase.RESYNC;
+            return;
+        }
         closeOwned();
-        resyncMenu = null; resyncRequested = false; resyncNeedsAttention = false;
+        resyncMenu = null; resyncFence = null; resyncCursor = null; resyncNeedsAttention = false;
         runtime.actionBroker().releaseOwner(OWNER);
         phase = Phase.PAUSED;
         message(reason);
     }
 
-    private void discard() {
-        transfer = null; menu = null; candidate = -1; template = null;
+    void discard() {
+        transfer = null; menu = null; hiddenScreen = null; candidate = -1; template = null;
         openingContents = null; openingCursor = null; slotStatesSeen = 0;
-        resyncMenu = null; resyncRequested = false; resyncNeedsAttention = false;
+        resyncMenu = null; resyncFence = null; resyncCursor = null; resyncNeedsAttention = false;
         remaining.clear(); if (highlights != null) highlights.clear();
         phase = Phase.IDLE; cancelling = false; scanPaused = false;
         runtime.actionBroker().releaseOwner(OWNER);
@@ -424,13 +386,13 @@ public final class ContainerSyncController implements RuntimeComponent {
         if (!sameWorld() || event.reason().equals("disconnect") || event.reason().equals("client_scope_changed")
                 || event.reason().equals("local_player_init")) discard();
         else if (phase != Phase.IDLE) {
-            cancel();
-            // ActionBroker clears leases earlier in the epoch reset. Retain ownership for draining.
-            if (phase == Phase.TRANSFER || phase == Phase.OPENING || phase == Phase.CONTENT || phase == Phase.RESYNC) acquire();
+            if (!event.reason().equals("work_switch_off")) cancel();
+            // The broker has already cleared leases. Reclaim an active sync or its pending drain.
+            if (isActive()) acquire();
         }
     }
 
-    private void message(String key, Object... args) {
+    void message(String key, Object... args) {
         MessageUtils.setOverlayMessage(net.minecraft.client.resources.language.I18n.get("litematica-printer.message.container_sync." + key, args));
     }
 }

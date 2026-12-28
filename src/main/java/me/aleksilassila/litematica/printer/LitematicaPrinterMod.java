@@ -1,6 +1,8 @@
 package me.aleksilassila.litematica.printer;
 
 import fi.dy.masa.malilib.event.InitializationHandler;
+import me.aleksilassila.litematica.printer.handler.SchematicProgressTracker;
+import me.aleksilassila.litematica.printer.integration.inventory.ManualEasyPlace;
 import me.aleksilassila.litematica.printer.runtime.PrinterRuntime;
 import me.aleksilassila.litematica.printer.runtime.RuntimeAccess;
 import net.fabricmc.api.ClientModInitializer;
@@ -19,6 +21,7 @@ public class LitematicaPrinterMod implements ModInitializer, ClientModInitialize
 
     @Override
     public void onInitializeClient() {
+        if (PrinterDebug.ENABLED) PrinterDebug.log("client started version={}", Reference.VERSION);
         // 必须在这一步注册：再晚就来不及和服务端协商通道了
         VoidWarehouseRestockNetwork.init();
         // 材料列表的库存查询：注册两条通道 + 收包器；真正发包由下面的 tick 驱动
@@ -30,6 +33,11 @@ public class LitematicaPrinterMod implements ModInitializer, ClientModInitialize
         PrinterRuntime runtime = new PrinterRuntime();
         RuntimeAccess.install(runtime);
         ClientTickEvents.END_CLIENT_TICK.register(runtime::tick);
+        ClientTickEvents.END_CLIENT_TICK.register(ManualEasyPlace::tick);
+        var progress = SchematicProgressTracker.INSTANCE;
+        ClientTickEvents.END_CLIENT_TICK.register(progress::tick);
+        ClientChunkEvents.CHUNK_LOAD.register(progress::chunkLoaded);
+        ClientChunkEvents.CHUNK_UNLOAD.register(progress::chunkUnloaded);
         ClientChunkEvents.CHUNK_LOAD.register(runtime.scanEngine()::invalidateChunk);
         ClientChunkEvents.CHUNK_UNLOAD.register(runtime.scanEngine()::invalidateChunk);
         // 查询只在「玩家正看着材料列表」时才真的发出去，所以放每 tick 里问一句最省心：
